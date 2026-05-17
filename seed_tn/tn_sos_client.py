@@ -65,6 +65,34 @@ class TNSOSClient:
         self._page: Optional[Page] = None
         self._form_loaded: bool = False  # navigate only once per session
 
+    async def close(self) -> None:
+        """Cleanly shut down browser and playwright to avoid GC RuntimeError."""
+        try:
+            if self._page and not self._page.is_closed():
+                await self._page.close()
+        except Exception:
+            pass
+        try:
+            if self._context:
+                await self._context.close()
+        except Exception:
+            pass
+        try:
+            if self._browser:
+                await self._browser.close()
+        except Exception:
+            pass
+        try:
+            if self._playwright:
+                await self._playwright.stop()
+        except Exception:
+            pass
+        self._page = None
+        self._context = None
+        self._browser = None
+        self._playwright = None
+        log.info("Browser closed cleanly.")
+
     async def _ensure_browser(self) -> Page:
         if self._page is not None:
             return self._page
@@ -250,11 +278,6 @@ class TNSOSClient:
         """
         Fill the CN input using Playwright's fill() which drives the framework-level
         ControlValueAccessor that Angular ReactiveFormsModule registers on inputs.
-
-        dispatchEvent('input'/'change') only reaches template-driven ngModel;
-        it does NOT update a FormControl's internal value. fill() is the correct
-        Playwright primitive — it clears the field, sets the value, and triggers
-        the Angular value accessor pipeline in one atomic operation.
         """
         try:
             await cn_input.wait_for(state="visible", timeout=3_000)
@@ -263,7 +286,6 @@ class TNSOSClient:
 
         await cn_input.fill(cn_str)
 
-        # Confirm Angular saw the value by reading it back from the DOM
         actual = await cn_input.input_value()
         if actual != cn_str:
             log.warning("fill() value mismatch: expected %r got %r — retrying with type()", cn_str, actual)
@@ -276,12 +298,9 @@ class TNSOSClient:
         """Submit the search and wait for Kendo to finish loading.
 
         Submit strategy (three attempts, first success wins):
-          1. Invoke the button's DoSearch_ onclick handler via page.evaluate() —
-             bypasses visibility entirely and calls the exact same JS the button
-             would call when clicked by a human.
-          2. Press Enter on the focused CN input — fires Angular's (keydown.enter)/
-             (ngSubmit) pipeline without touching the button at all.
-          3. force-click the Search button — last resort, skips visibility check.
+          1. Invoke the button's DoSearch_ onclick handler via page.evaluate()
+          2. Press Enter on the focused CN input
+          3. force-click the Search button
         """
         await page.wait_for_timeout(800)
 
@@ -321,7 +340,7 @@ class TNSOSClient:
             except Exception as exc:
                 log.warning("Enter-key submit failed: %s", exc)
 
-        # Attempt 3: force-click the Search button (bypasses visibility check).
+        # Attempt 3: force-click the Search button.
         if not submitted:
             try:
                 search_btn = page.locator('button[id^="Search_"]').first
@@ -348,11 +367,6 @@ class TNSOSClient:
             await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
 
     async def _row_has_data(self, row) -> bool:
-        """
-        Return True if this tbody row looks like a real data row.
-        Kendo always injects a single-cell 'No Records Available' placeholder row;
-        real rows have >= ROW_MIN_CELLS tds (counting hidden ones).
-        """
         return await row.locator("td").count() >= ROW_MIN_CELLS
 
     async def _wait_for_grid_settle(
@@ -464,7 +478,6 @@ class TNSOSClient:
                 await self._dump_page_state(page, label=f"cn-{cn_str}-{grid_state}")
                 return "error", None
 
-            # Find the first real data row
             rows = page.locator("table tbody tr")
             found_row = None
             for i in range(await rows.count()):
@@ -479,15 +492,6 @@ class TNSOSClient:
                 return "error", None
 
             cells = found_row.locator("td")
-            # Confirmed column layout from live DOM inspection:
-            #   0 = hidden internal DB id  (display:none — skip)
-            #   1 = Control Number
-            #   2 = Name
-            #   3 = Other Names
-            #   4 = Entity Type
-            #   5 = Status
-            #   6 = Formed In
-            #   7 = Registration Date
             control_number    = (await cells.nth(1).inner_text()).strip()
             name              = (await cells.nth(2).inner_text()).strip()
             entity_type       = (await cells.nth(4).inner_text()).strip()
