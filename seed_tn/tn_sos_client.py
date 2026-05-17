@@ -2,6 +2,7 @@ import asyncio
 import logging
 import random
 from typing import Tuple, Optional, Dict
+from urllib.parse import urlparse
 
 from playwright.async_api import async_playwright, Page
 from playwright_stealth import Stealth
@@ -55,8 +56,16 @@ class TNSOSClient:
         self._page: Optional[Page] = None
 
     @property
+    def _origin(self) -> str:
+        """Extract scheme+host from target_url, e.g. https://tncab.tnsos.gov"""
+        parsed = urlparse(self.cfg.target_url)
+        return f"{parsed.scheme}://{parsed.netloc}"
+
+    @property
     def _portal_url(self) -> str:
-        return self.cfg.target_url.rstrip("/") + PORTAL_SEARCHES_PATH
+        # Build from origin only so PORTAL_SEARCHES_PATH is always an absolute path.
+        # e.g. https://tncab.tnsos.gov + /portal/public-searches
+        return self._origin + PORTAL_SEARCHES_PATH
 
     async def _ensure_browser(self) -> Page:
         if self._page is not None:
