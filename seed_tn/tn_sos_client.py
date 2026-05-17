@@ -384,6 +384,11 @@ class TNSOSClient:
                 row = rows.nth(i)
                 if await self._row_has_data(row):
                     return row
+            # DEBUG — remove after diagnosis
+            tbody_html = await page.evaluate(
+                "() => document.querySelector('table tbody')?.innerHTML?.slice(0, 1500) ?? 'NO TBODY'"
+            )
+            log.warning("_find_data_row: no qualifying rows. tbody HTML: %s", tbody_html)
         except Exception:
             pass
         return None
