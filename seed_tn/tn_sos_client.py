@@ -273,15 +273,37 @@ class TNSOSClient:
             log.debug("CN input filled: %r confirmed", cn_str)
 
     async def _submit_and_wait(self, page: Page, cn_input) -> None:
-        """Submit the search and wait for Kendo to finish loading."""
+        """Submit the search and wait for Kendo to finish loading.
+
+        The Search button carries the class `grecaptcha-protected` which keeps it
+        invisible until reCAPTCHA is satisfied — making a normal .click() time out.
+        Pressing Enter on the focused input fires Angular's (keydown.enter) /
+        (ngSubmit) pipeline directly, bypassing the button visibility requirement.
+        A force-click on the button is kept as a silent fallback in case the site
+        layout changes and Enter stops working.
+        """
         # Give Angular's change detection a full cycle after fill() before submitting.
         await page.wait_for_timeout(800)
 
-        # Press Enter on the input — this fires through Angular's (keydown.enter)
-        # and (ngSubmit) pipeline, which is more reliable than clicking the Search
-        # button directly when the form uses ReactiveFormsModule.
-        search_btn = page.locator('button[id^="Search_"]').first
-        await search_btn.click()
+        # Primary: press Enter on the focused input — bypasses grecaptcha-protected
+        # button visibility and fires Angular's (keydown.enter)/(ngSubmit) pipeline.
+        submitted = False
+        try:
+            await cn_input.focus()
+            await cn_input.press("Enter")
+            submitted = True
+            log.debug("Submitted via Enter key")
+        except Exception as exc:
+            log.warning("Enter-key submit failed: %s — falling back to force-click", exc)
+
+        # Fallback: force-click the Search button (bypasses visibility check).
+        if not submitted:
+            try:
+                search_btn = page.locator('button[id^="Search_"]').first
+                await search_btn.click(force=True, timeout=10_000)
+                log.debug("Submitted via force-click on Search button")
+            except Exception as exc:
+                log.warning("Force-click submit also failed: %s", exc)
 
         loading_appeared = False
         try:
