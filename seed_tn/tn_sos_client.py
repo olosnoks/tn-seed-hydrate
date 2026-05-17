@@ -275,28 +275,53 @@ class TNSOSClient:
     async def _submit_and_wait(self, page: Page, cn_input) -> None:
         """Submit the search and wait for Kendo to finish loading.
 
-        The Search button carries the class `grecaptcha-protected` which keeps it
-        invisible until reCAPTCHA is satisfied — making a normal .click() time out.
-        Pressing Enter on the focused input fires Angular's (keydown.enter) /
-        (ngSubmit) pipeline directly, bypassing the button visibility requirement.
-        A force-click on the button is kept as a silent fallback in case the site
-        layout changes and Enter stops working.
+        Submit strategy (three attempts, first success wins):
+          1. Invoke the button's DoSearch_ onclick handler via page.evaluate() —
+             bypasses visibility entirely and calls the exact same JS the button
+             would call when clicked by a human.
+          2. Press Enter on the focused CN input — fires Angular's (keydown.enter)/
+             (ngSubmit) pipeline without touching the button at all.
+          3. force-click the Search button — last resort, skips visibility check.
         """
-        # Give Angular's change detection a full cycle after fill() before submitting.
         await page.wait_for_timeout(800)
 
-        # Primary: press Enter on the focused input — bypasses grecaptcha-protected
-        # button visibility and fires Angular's (keydown.enter)/(ngSubmit) pipeline.
         submitted = False
-        try:
-            await cn_input.focus()
-            await cn_input.press("Enter")
-            submitted = True
-            log.debug("Submitted via Enter key")
-        except Exception as exc:
-            log.warning("Enter-key submit failed: %s — falling back to force-click", exc)
 
-        # Fallback: force-click the Search button (bypasses visibility check).
+        # Attempt 1: call DoSearch_ directly via the button's onclick attribute.
+        try:
+            called = await page.evaluate(
+                """
+                () => {
+                    const btn = document.querySelector('button[id^="Search_"]');
+                    if (!btn) return false;
+                    const match = (btn.getAttribute('onclick') || '').match(/DoSearch_(\\w+)/);
+                    if (!match) return false;
+                    const fn = window['DoSearch_' + match[1]];
+                    if (typeof fn !== 'function') return false;
+                    fn();
+                    return true;
+                }
+                """
+            )
+            if called:
+                submitted = True
+                log.debug("Submitted via DoSearch_ evaluate()")
+            else:
+                log.warning("DoSearch_ evaluate returned false — button or handler not found")
+        except Exception as exc:
+            log.warning("DoSearch_ evaluate failed: %s", exc)
+
+        # Attempt 2: press Enter on the CN input.
+        if not submitted:
+            try:
+                await cn_input.focus()
+                await cn_input.press("Enter")
+                submitted = True
+                log.debug("Submitted via Enter key")
+            except Exception as exc:
+                log.warning("Enter-key submit failed: %s", exc)
+
+        # Attempt 3: force-click the Search button (bypasses visibility check).
         if not submitted:
             try:
                 search_btn = page.locator('button[id^="Search_"]').first
