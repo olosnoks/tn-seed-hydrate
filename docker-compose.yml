@@ -1,0 +1,37 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: tn-seed-hydrate-postgres
+    environment:
+      POSTGRES_DB: ${DB_NAME}
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  seed_tn:
+    build:
+      context: .
+      dockerfile: Dockerfile.seed
+    container_name: tn-seed-hydrate-seed-tn
+    env_file: .env
+    depends_on:
+      - postgres
+    restart: unless-stopped
+
+  hydrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.hydrate
+    container_name: tn-seed-hydrate-hydrate
+    env_file: .env
+    depends_on:
+      - postgres
+    restart: unless-stopped
+
+volumes:
+  pgdata:

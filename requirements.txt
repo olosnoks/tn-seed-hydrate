@@ -1,0 +1,3 @@
+psycopg2-binary
+asyncio
+# plus whatever you’re already using in seed-hydrate for Playwright/Camoufox, logging, etc.
