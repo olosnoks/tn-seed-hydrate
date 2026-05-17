@@ -4,7 +4,7 @@ import random
 from typing import Tuple, Optional, Dict
 
 from playwright.async_api import async_playwright, Page
-from playwright_stealth import Stealth
+from playwright_stealth import stealth_async
 
 from .config import TNSeedConfig
 
@@ -35,9 +35,6 @@ CN_INPUT_SELECTORS = [
     'input[data-val-property-name*="ile"]',
 ]
 
-# Stealth instance (v2 API — configure once, reuse)
-_stealth = Stealth()
-
 
 class TNSOSClient:
     """Client for Tennessee SOS Business Entity Search (control-number mode)."""
@@ -59,12 +56,9 @@ class TNSOSClient:
 
         log.info("Launching headless Firefox...")
         self._playwright = await async_playwright().start()
-        # Use stealth v2: launch browser via Stealth context manager
-        self._browser = await _stealth.use_async(
-            self._playwright.firefox.launch(
-                headless=True,
-                args=["--no-sandbox", "--disable-dev-shm-usage"],
-            )
+        self._browser = await self._playwright.firefox.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage"],
         )
         self._context = await self._browser.new_context(
             user_agent=(
@@ -76,6 +70,8 @@ class TNSOSClient:
             timezone_id="America/Chicago",
         )
         self._page = await self._context.new_page()
+        # playwright-stealth 2.x: patch the page, not the browser launch
+        await stealth_async(self._page)
         log.info("Browser ready (stealth mode active).")
         return self._page
 
