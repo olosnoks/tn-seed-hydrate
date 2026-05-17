@@ -2,6 +2,7 @@ import asyncio
 import logging
 import random
 from typing import Tuple, Optional, Dict
+from urllib.parse import urljoin
 
 from playwright.async_api import async_playwright, Page
 
@@ -11,6 +12,10 @@ log = logging.getLogger(__name__)
 
 NAV_TIMEOUT = 30_000  # ms — hard cap per page.goto
 WAIT_AFTER_SEARCH = (800, 1500)  # jitter range ms
+
+# The hub landing page just shows a menu of search types.
+# The actual control-number form lives one level deeper.
+CN_SEARCH_PATH = "/control-number"
 
 
 class TNSOSClient:
@@ -22,6 +27,12 @@ class TNSOSClient:
         self._browser = None
         self._context = None
         self._page: Optional[Page] = None
+
+    @property
+    def _cn_form_url(self) -> str:
+        """URL of the control-number search form (not the hub landing page)."""
+        base = self.cfg.target_url.rstrip("/")
+        return base + CN_SEARCH_PATH
 
     async def _ensure_browser(self) -> Page:
         if self._page is not None:
@@ -45,41 +56,39 @@ class TNSOSClient:
         return self._page
 
     async def _goto(self, page: Page, url: str) -> None:
-        """Navigate with a hard timeout; fall back to domcontentloaded if networkidle times out."""
+        """Navigate with a hard timeout; fall back gracefully if networkidle times out."""
         log.debug("Navigating to %s", url)
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
         except Exception as exc:
             log.warning("goto(%s) raised %s — continuing anyway", url, exc)
 
-    async def _click_search(self, page: Page) -> None:
-        """Click the Search submit button, avoiding other buttons that fuzzy-match 'Search'.
+    async def _submit_search(self, page: Page, control_input) -> None:
+        """Submit the control-number search form.
 
-        The TNCaB portal (Kendo UI) renders helper buttons whose titles contain
-        'Search' (e.g. 'How to use this search', 'Back to Searches'), which causes
-        Playwright strict-mode violations when using get_by_role with a loose name.
-
-        Strategy (tried in order):
-        1. CSS attribute selector on data-val-tooltip="Search" (most specific)
-        2. button[title="Search"] (title attribute exact match)
-        3. get_by_role with exact=True (accessibility-name exact match)
+        Prefers pressing Enter on the input (works regardless of how the portal
+        renders its submit element) with a button-click fallback.
         """
-        # Strategy 1: Kendo button with tooltip exactly "Search"
-        btn = page.locator('button[data-val-tooltip="Search"]')
-        count = await btn.count()
-        if count == 1:
-            await btn.click()
-            return
+        # Primary: Enter key — triggers form submission without needing to locate
+        # a submit button by accessible name (avoids strict-mode violations).
+        await control_input.press("Enter")
 
-        # Strategy 2: title attribute exact match
-        btn = page.locator('button[title="Search"]')
-        count = await btn.count()
-        if count == 1:
-            await btn.click()
-            return
+        # Give the page a moment to react; if it didn't navigate/update, try
+        # clicking the first button whose onclick/title looks like a submit.
+        await page.wait_for_timeout(400)
 
-        # Strategy 3: role + exact name match (avoids partial substring hits)
-        await page.get_by_role("button", name="Search", exact=True).click()
+        # Fallback: look for a button with title or tooltip exactly "Search"
+        # (not partial — avoids matching 'How to use this search' etc.)
+        for selector in [
+            'button[data-val-tooltip="Search"]',
+            'button[title="Search"]',
+            'button[type="submit"]',
+        ]:
+            btn = page.locator(selector)
+            if await btn.count() == 1:
+                log.debug("Submit fallback: clicking %s", selector)
+                await btn.click()
+                return
 
     async def warmup(self) -> None:
         log.info("Starting warmup...")
@@ -89,7 +98,8 @@ class TNSOSClient:
             await self._goto(page, self.cfg.warmup_url)
             await page.wait_for_timeout(random.randint(1000, 2000))
 
-        await self._goto(page, self.cfg.target_url)
+        # Warm up on the CN form URL directly, not the hub landing page.
+        await self._goto(page, self._cn_form_url)
         await page.mouse.move(200, 200)
         await page.mouse.move(400, 400)
         await page.wait_for_timeout(random.randint(1000, 2000))
@@ -109,7 +119,8 @@ class TNSOSClient:
         log.info("Fetching CN %s", cn_str)
 
         try:
-            await self._goto(page, self.cfg.target_url)
+            # Always navigate to the CN form, not the hub landing page.
+            await self._goto(page, self._cn_form_url)
 
             title = await page.title()
             log.debug("Page title after nav: %s", title)
@@ -121,7 +132,7 @@ class TNSOSClient:
             control_input = page.locator('input[data-val-property-name="Filenumber"]')
             await control_input.fill(cn_str)
 
-            await self._click_search(page)
+            await self._submit_search(page, control_input)
             await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
 
             if await page.locator("text=Cloudflare").first.is_visible():
