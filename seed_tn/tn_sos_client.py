@@ -15,6 +15,10 @@ FORM_TIMEOUT = 30_000
 SPA_HYDRATION_WAIT = 3_000
 WAIT_AFTER_SEARCH = (800, 1500)
 
+# Grid settle: how long to poll for a settled grid state (ms)
+GRID_SETTLE_TIMEOUT = 15_000
+GRID_SETTLE_POLL = 200
+
 # Direct URL — the CN search form is accessible without any hub navigation.
 BSEARCH_URL = "https://tncab.tnsos.gov/portal/business-entity-search"
 
@@ -204,11 +208,44 @@ class TNSOSClient:
             except Exception:
                 log.warning("Kendo loading overlay never cleared — proceeding anyway")
         else:
-            # Fallback: brief networkidle or fixed wait
+            # Brief fixed wait — enough for the XHR to fire and DOM to update
+            await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
+
+    async def _wait_for_grid_settle(self, page: Page) -> None:
+        """
+        Poll until the Kendo grid is in a definitive state:
+          - At least one data row with >= 8 tds is visible, OR
+          - The 'No Records Available' text is visible.
+
+        This replaces the unreliable networkidle fallback which fires as soon
+        as the XHR completes but before Angular/Kendo has finished rendering
+        the result rows into the DOM.
+        """
+        deadline = asyncio.get_event_loop().time() + GRID_SETTLE_TIMEOUT / 1000
+        while asyncio.get_event_loop().time() < deadline:
+            # Check for the empty-state sentinel first (cheapest path)
             try:
-                await page.wait_for_load_state("networkidle", timeout=10_000)
+                if await page.locator("text=No Records Available").first.is_visible():
+                    return
             except Exception:
-                await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
+                pass
+
+            # Check for at least one rendered data row
+            try:
+                rows = page.locator("table tbody tr")
+                count = await rows.count()
+                for i in range(count):
+                    row = rows.nth(i)
+                    if not await row.is_visible():
+                        continue
+                    if await row.locator("td").count() >= 8:
+                        return  # Grid has data rows — settled
+            except Exception:
+                pass
+
+            await page.wait_for_timeout(GRID_SETTLE_POLL)
+
+        log.warning("Grid did not settle within %dms — proceeding anyway", GRID_SETTLE_TIMEOUT)
 
     async def warmup(self) -> None:
         log.info("Starting warmup...")
@@ -244,6 +281,10 @@ class TNSOSClient:
             # Use click(click_count=3)+type so Kendo/Angular bindings fire
             await self._fill_cn_input(cn_input, cn_str)
             await self._submit_and_wait(page, cn_input)
+
+            # Wait for the grid to reach a definitive rendered state before
+            # attempting to read rows. networkidle fires too early on this SPA.
+            await self._wait_for_grid_settle(page)
 
             if await page.locator("text=Cloudflare").first.is_visible():
                 log.warning("Cloudflare block after search for CN %s", cn_str)
