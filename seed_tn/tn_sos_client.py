@@ -38,6 +38,9 @@ KENDO_LOADING = ".k-loading-mask, .k-grid-loading"
 KENDO_WINDOW = ".k-window"
 KENDO_OVERLAY = ".k-overlay"
 
+# Keywords that indicate a "no results" modal (case-insensitive)
+NO_RESULT_KEYWORDS = ("no record", "not found", "no result", "no match", "no data", "0 result")
+
 # Stealth instance — reuse across calls
 _stealth = Stealth()
 
@@ -86,7 +89,6 @@ class TNSOSClient:
         except Exception as exc:
             log.warning("Screenshot failed: %s", exc)
         try:
-            # 8000 chars to capture past <head> into <body>
             snippet = await page.evaluate("() => document.documentElement.outerHTML.slice(0, 8000)")
             log.warning("=== PAGE HTML (%s) ===\n%s", label, snippet)
         except Exception as exc:
@@ -96,72 +98,71 @@ class TNSOSClient:
         except Exception:
             pass
 
-    async def _dismiss_kendo_modals(self, page: Page) -> None:
+    async def _dismiss_modal(self, page: Page) -> None:
         """
-        Dismiss any open Kendo modal dialogs.
+        Close a visible k-window by any means. Call only AFTER reading its text.
+        """
+        window = page.locator(KENDO_WINDOW).first
+        for sel in [
+            f"{KENDO_WINDOW} button:has-text('Close')",
+            f"{KENDO_WINDOW} button:has-text('OK')",
+            f"{KENDO_WINDOW} button:has-text('Cancel')",
+            f"{KENDO_WINDOW} .k-window-titlebar .k-button",
+            f"{KENDO_WINDOW} .k-window-action",
+        ]:
+            try:
+                btn = page.locator(sel).first
+                if await btn.is_visible():
+                    await btn.click(timeout=3_000)
+                    await page.wait_for_timeout(300)
+                    if not await window.is_visible():
+                        return
+            except Exception:
+                continue
 
-        IMPORTANT: Only call this during warmup or inside _wait_for_grid_settle
-        (i.e. after a search XHR fires). Do NOT call before submitting a search
-        — the session/terms dialog on first page load uses the same k-window
-        class, and its X button resets the form state when clicked.
+        await page.keyboard.press("Escape")
+        await page.wait_for_timeout(400)
+        if not await window.is_visible():
+            return
 
-        Strategy:
-          1. Check if a .k-window is visible — bail early if not.
-          2. Try clicking standard dismiss buttons inside the window.
-          3. Fall back to pressing Escape.
-          4. Last resort: force-click the overlay to dismiss it.
+        try:
+            overlay = page.locator(KENDO_OVERLAY).first
+            if await overlay.is_visible():
+                await overlay.click(force=True, timeout=3_000)
+                await page.wait_for_timeout(300)
+        except Exception:
+            pass
+
+    async def _check_kendo_modal(self, page: Page) -> Optional[str]:
+        """
+        Inspect any visible Kendo modal and return a result sentinel:
+          "not_found" – modal text indicates no matching records
+          "error"     – modal text is something else (server error, etc.)
+          None        – no modal visible
+
+        The modal is dismissed after reading its text so the form is
+        left in a clean state for the next search.
         """
         try:
             window = page.locator(KENDO_WINDOW).first
             if not await window.is_visible():
-                return
+                return None
 
-            log.warning("Kendo modal detected — attempting to dismiss")
+            text = (await window.inner_text()).strip().lower()
+            log.warning("Kendo modal text: %r", text[:200])
 
-            # Try standard close/confirm buttons first
-            dismiss_selectors = [
-                f"{KENDO_WINDOW} button:has-text('Close')",
-                f"{KENDO_WINDOW} button:has-text('OK')",
-                f"{KENDO_WINDOW} button:has-text('Cancel')",
-                f"{KENDO_WINDOW} button:has-text('Dismiss')",
-                f"{KENDO_WINDOW} .k-window-titlebar .k-button",
-                f"{KENDO_WINDOW} .k-window-action",
-            ]
-            for sel in dismiss_selectors:
-                try:
-                    btn = page.locator(sel).first
-                    if await btn.is_visible():
-                        await btn.click(timeout=3_000)
-                        await page.wait_for_timeout(300)
-                        if not await window.is_visible():
-                            log.info("Modal dismissed via button: %s", sel)
-                            return
-                except Exception:
-                    continue
+            if any(kw in text for kw in NO_RESULT_KEYWORDS):
+                await self._dismiss_modal(page)
+                return "not_found"
 
-            # Try Escape key
-            await page.keyboard.press("Escape")
-            await page.wait_for_timeout(500)
-            if not await window.is_visible():
-                log.info("Modal dismissed via Escape")
-                return
-
-            # Force-click the overlay as last resort
-            try:
-                overlay = page.locator(KENDO_OVERLAY).first
-                if await overlay.is_visible():
-                    await overlay.click(force=True, timeout=3_000)
-                    await page.wait_for_timeout(300)
-                    log.info("Modal dismissed via overlay force-click")
-            except Exception:
-                pass
-
-            if await window.is_visible():
-                log.warning("Could not dismiss Kendo modal — proceeding anyway")
-                await self._dump_page_state(page, label="modal-stuck")
+            # Unknown modal — log it, dismiss, treat as error
+            await self._dump_page_state(page, label="modal-unknown")
+            await self._dismiss_modal(page)
+            return "error"
 
         except Exception as exc:
-            log.warning("_dismiss_kendo_modals error: %s", exc)
+            log.warning("_check_kendo_modal error: %s", exc)
+            return None
 
     async def _load_search_form(self, page: Page) -> bool:
         """
@@ -278,27 +279,33 @@ class TNSOSClient:
         else:
             await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
 
-    async def _wait_for_grid_settle(self, page: Page) -> None:
+    async def _wait_for_grid_settle(self, page: Page) -> str:
         """
-        Poll until the Kendo grid is in a definitive state:
-          - At least one data row with >= 8 tds is visible, OR
-          - The 'No Records Available' text is visible.
+        Poll until the Kendo grid reaches a definitive state. Returns:
+          "found"     – a data row with >=8 tds is visible
+          "not_found" – "No Records Available" text OR modal said no records
+          "error"     – modal with unrecognised text appeared
+          "timeout"   – poll loop expired without a definitive state
 
-        Modals are dismissed here (after XHR) since that is the only safe
-        time — mid-flight popups like error dialogs should be cleared, but
-        the initial session dialog must have been handled in warmup already.
+        Key insight: the site fires a k-window modal as the result
+        notification for empty searches. We must READ the modal text
+        before dismissing it — its content IS the result signal.
         """
         deadline = asyncio.get_event_loop().time() + GRID_SETTLE_TIMEOUT / 1000
         while asyncio.get_event_loop().time() < deadline:
-            # Dismiss any unexpected modal that appeared after the XHR
-            await self._dismiss_kendo_modals(page)
+            # Check for modal FIRST — read its text, then dismiss
+            modal_result = await self._check_kendo_modal(page)
+            if modal_result is not None:
+                return modal_result
 
+            # Check for the inline "No Records Available" text in the grid
             try:
                 if await page.locator("text=No Records Available").first.is_visible():
-                    return
+                    return "not_found"
             except Exception:
                 pass
 
+            # Check for a populated data row
             try:
                 rows = page.locator("table tbody tr")
                 count = await rows.count()
@@ -307,13 +314,14 @@ class TNSOSClient:
                     if not await row.is_visible():
                         continue
                     if await row.locator("td").count() >= 8:
-                        return
+                        return "found"
             except Exception:
                 pass
 
             await page.wait_for_timeout(GRID_SETTLE_POLL)
 
         log.warning("Grid did not settle within %dms — proceeding anyway", GRID_SETTLE_TIMEOUT)
+        return "timeout"
 
     async def warmup(self) -> None:
         log.info("Starting warmup...")
@@ -322,9 +330,6 @@ class TNSOSClient:
         await page.mouse.move(200, 200)
         await page.mouse.move(400, 400)
         await page.wait_for_timeout(random.randint(800, 1500))
-        # Dismiss any session/terms dialog shown on first page load
-        # BEFORE scanning begins so it doesn't interfere with searches.
-        await self._dismiss_kendo_modals(page)
         log.info("Warmup complete. Page title: %s | Form ready: %s", await page.title(), ready)
 
     async def fetch_control_number(self, cn: int) -> Tuple[str, Optional[Dict]]:
@@ -352,17 +357,23 @@ class TNSOSClient:
             await self._fill_cn_input(cn_input, cn_str)
             await self._submit_and_wait(page, cn_input)
 
-            # Wait for grid to settle; also dismisses any mid-flight modals.
-            await self._wait_for_grid_settle(page)
+            # Wait for grid to reach a definitive state
+            grid_state = await self._wait_for_grid_settle(page)
 
             if await page.locator("text=Cloudflare").first.is_visible():
                 log.warning("Cloudflare block after search for CN %s", cn_str)
                 return "blocked", None
 
-            if await page.locator("text=No Records Available").first.is_visible():
+            if grid_state == "not_found":
                 log.debug("CN %s not found", cn_str)
                 return "not_found", None
 
+            if grid_state in ("error", "timeout"):
+                log.warning("CN %s: grid_state=%s", cn_str, grid_state)
+                await self._dump_page_state(page, label=f"cn-{cn_str}-{grid_state}")
+                return "error", None
+
+            # grid_state == "found" — scrape the first data row
             rows = page.locator("table tbody tr")
             found_row = None
             for i in range(await rows.count()):
@@ -375,12 +386,12 @@ class TNSOSClient:
                     break
 
             if found_row is None:
-                log.warning("CN %s: no data rows found (grid still empty)", cn_str)
+                log.warning("CN %s: grid_state=found but row gone on scrape", cn_str)
                 await self._dump_page_state(page, label=f"cn-{cn_str}-unexpected")
                 return "error", None
 
             cells = found_row.locator("td")
-            # Column order (based on screenshot):
+            # Column order (confirmed from screenshot):
             # 0=Details btn  1=Control No.  2=Name  3=Other Names
             # 4=Entity Type  5=Status  6=Formed In  7=Registration Date
             control_number    = (await cells.nth(1).inner_text()).strip()
