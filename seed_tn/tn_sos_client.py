@@ -41,6 +41,9 @@ KENDO_OVERLAY = ".k-overlay"
 # Keywords that indicate a "no results" modal (case-insensitive)
 NO_RESULT_KEYWORDS = ("no record", "not found", "no result", "no match", "no data", "0 result")
 
+# Keywords that indicate an informational/help modal — safe to dismiss and retry
+HELP_MODAL_KEYWORDS = ("search help", "how to use", "to use the search")
+
 # Stealth instance — reuse across calls
 _stealth = Stealth()
 
@@ -137,6 +140,7 @@ class TNSOSClient:
         """
         Inspect any visible Kendo modal and return a result sentinel:
           "not_found" – modal text indicates no matching records
+          "help"      – modal is an informational/help popup (safe to dismiss & retry)
           "error"     – modal text is something else (server error, etc.)
           None        – no modal visible
 
@@ -154,6 +158,11 @@ class TNSOSClient:
             if any(kw in text for kw in NO_RESULT_KEYWORDS):
                 await self._dismiss_modal(page)
                 return "not_found"
+
+            if any(kw in text for kw in HELP_MODAL_KEYWORDS):
+                log.info("Search-help modal detected — dismissing and will retry submit")
+                await self._dismiss_modal(page)
+                return "help"
 
             # Unknown modal — log it, dismiss, treat as error
             await self._dump_page_state(page, label="modal-unknown")
@@ -279,7 +288,12 @@ class TNSOSClient:
         else:
             await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
 
-    async def _wait_for_grid_settle(self, page: Page) -> str:
+    async def _wait_for_grid_settle(
+        self,
+        page: Page,
+        cn_str: str,
+        cn_input,
+    ) -> str:
         """
         Poll until the Kendo grid reaches a definitive state. Returns:
           "found"     – a data row with >=8 tds is visible
@@ -290,11 +304,33 @@ class TNSOSClient:
         Key insight: the site fires a k-window modal as the result
         notification for empty searches. We must READ the modal text
         before dismissing it — its content IS the result signal.
+
+        When a "Search Help" informational modal appears it means Angular
+        hadn't finished binding the input when Search was clicked.  In
+        that case we re-fill the CN and re-submit (up to MAX_HELP_RETRIES).
         """
+        MAX_HELP_RETRIES = 2
+        help_retries = 0
+
         deadline = asyncio.get_event_loop().time() + GRID_SETTLE_TIMEOUT / 1000
         while asyncio.get_event_loop().time() < deadline:
             # Check for modal FIRST — read its text, then dismiss
             modal_result = await self._check_kendo_modal(page)
+
+            if modal_result == "help":
+                if help_retries >= MAX_HELP_RETRIES:
+                    log.warning("CN %s: help modal appeared %d times — giving up", cn_str, help_retries + 1)
+                    return "error"
+                help_retries += 1
+                log.info("CN %s: re-filling and re-submitting after help modal (attempt %d)", cn_str, help_retries)
+                # Give Angular a moment to fully hydrate before we try again
+                await page.wait_for_timeout(600)
+                await self._fill_cn_input(cn_input, cn_str)
+                await self._submit_and_wait(page, cn_input)
+                # Reset deadline after each retry so we get a full poll window
+                deadline = asyncio.get_event_loop().time() + GRID_SETTLE_TIMEOUT / 1000
+                continue
+
             if modal_result is not None:
                 return modal_result
 
@@ -358,7 +394,7 @@ class TNSOSClient:
             await self._submit_and_wait(page, cn_input)
 
             # Wait for grid to reach a definitive state
-            grid_state = await self._wait_for_grid_settle(page)
+            grid_state = await self._wait_for_grid_settle(page, cn_str, cn_input)
 
             if await page.locator("text=Cloudflare").first.is_visible():
                 log.warning("Cloudflare block after search for CN %s", cn_str)
