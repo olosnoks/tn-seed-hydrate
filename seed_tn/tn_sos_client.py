@@ -4,6 +4,7 @@ import random
 from typing import Tuple, Optional, Dict
 
 from playwright.async_api import async_playwright, Page
+from playwright_stealth import stealth_async
 
 from .config import TNSeedConfig
 
@@ -67,9 +68,13 @@ class TNSOSClient:
                 "Gecko/20100101 Firefox/135.0"
             ),
             viewport={"width": 1280, "height": 720},
+            locale="en-US",
+            timezone_id="America/Chicago",
         )
         self._page = await self._context.new_page()
-        log.info("Browser ready.")
+        # Apply stealth patches to evade Cloudflare Turnstile bot detection
+        await stealth_async(self._page)
+        log.info("Browser ready (stealth mode active).")
         return self._page
 
     async def _goto(self, page: Page, url: str) -> None:
