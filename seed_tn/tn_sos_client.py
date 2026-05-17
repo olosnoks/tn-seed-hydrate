@@ -9,18 +9,33 @@ from .config import TNSeedConfig
 
 log = logging.getLogger(__name__)
 
-NAV_TIMEOUT = 30_000       # ms — hard cap per page.goto
-FORM_TIMEOUT = 45_000      # ms — longer wait; Turnstile can take a moment
-WAIT_AFTER_SEARCH = (800, 1500)  # ms — give results time to render
+NAV_TIMEOUT = 30_000    # ms
+FORM_TIMEOUT = 45_000   # ms — SPA render can be slow
+WAIT_AFTER_SEARCH = (800, 1500)  # ms
 
-# Single-page portal — both Business Name and Control Number inputs live here.
-CN_SEARCH_URL_PATH = "/business-entity-search"
+# Portal URLs
+PORTAL_SEARCHES_PATH = "/portal/public-searches"
 
-# Selector for the Control Number input (identified from live page source).
-CN_INPUT_SELECTOR = 'input[aria-label="Control Number"]'
+# Step 1: click to open the Business Entity Search form
+BIZ_SEARCH_BUTTON_SELECTOR = 'input[role="button"][aria-label="Business Entity Search"]'
 
-# Turnstile iframe appears while Cloudflare is verifying the visitor.
-TURNSTILE_SELECTOR = "iframe[src*='challenges.cloudflare.com']"
+# Step 2: click the Control Number tab inside the form
+# The portal renders search-type tabs as buttons; try common label variants.
+CN_TAB_SELECTORS = [
+    'input[role="button"][aria-label="Control Number"]',
+    'button[aria-label="Control Number"]',
+    'a[aria-label="Control Number"]',
+    'text=Control Number',
+]
+
+# Step 3: the actual text input that accepts the CN value
+CN_INPUT_SELECTORS = [
+    'input[placeholder*="ontrol"]',      # "Control Number" placeholder
+    'input[aria-label*="ontrol"]',        # aria-label containing "ontrol"
+    'input[name*="ontrol"]',
+    'input[id*="ontrol"]',
+    'input[data-val-property-name]',      # Kendo generic fallback
+]
 
 
 class TNSOSClient:
@@ -34,11 +49,9 @@ class TNSOSClient:
         self._page: Optional[Page] = None
 
     @property
-    def _cn_form_url(self) -> str:
+    def _portal_url(self) -> str:
         base = self.cfg.target_url.rstrip("/")
-        # Strip any trailing path so we always hit the portal root correctly.
-        # target_url is expected to be https://tncab.tnsos.gov
-        return base + CN_SEARCH_URL_PATH
+        return base + PORTAL_SEARCHES_PATH
 
     async def _ensure_browser(self) -> Page:
         if self._page is not None:
@@ -62,59 +75,97 @@ class TNSOSClient:
         return self._page
 
     async def _goto(self, page: Page, url: str) -> None:
-        """Navigate with a hard timeout; fall back gracefully on errors."""
         log.debug("Navigating to %s", url)
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
         except Exception as exc:
-            log.warning("goto(%s) raised %s — continuing anyway", url, exc)
+            log.warning("goto(%s) raised %s — continuing", url, exc)
+
+    async def _find_cn_input(self, page: Page):
+        """Try each known selector until one returns a visible input."""
+        for sel in CN_INPUT_SELECTORS:
+            loc = page.locator(sel)
+            try:
+                await loc.first.wait_for(state="visible", timeout=3_000)
+                count = await loc.count()
+                if count == 1:
+                    log.debug("CN input matched by: %s", sel)
+                    return loc.first
+                elif count > 1:
+                    log.debug("CN input matched (%d) by: %s — using first", count, sel)
+                    return loc.first
+            except Exception:
+                continue
+        return None
 
     async def _goto_cn_form(self, page: Page) -> bool:
-        """Navigate to the search page and wait until the CN input is ready.
+        """Full SPA navigation to land on the Control Number search form.
 
-        Returns True if the form loaded successfully, False on timeout.
-        Always navigates fresh so the previous iteration's results DOM is gone.
+        Flow:
+          1. goto /portal/public-searches
+          2. click 'Business Entity Search' button
+          3. click 'Control Number' tab
+          4. wait for CN text input to be visible
+
+        Returns True if the CN input is ready, False on failure.
         """
-        await self._goto(page, self._cn_form_url)
-
-        # If Turnstile is present, wait for it to clear before proceeding.
+        # Step 1 — load the portal search hub
+        await self._goto(page, self._portal_url)
         try:
-            turnstile = page.locator(TURNSTILE_SELECTOR)
-            if await turnstile.count() > 0:
-                log.info("Turnstile detected — waiting for it to resolve...")
-                await turnstile.wait_for(state="hidden", timeout=FORM_TIMEOUT)
-                log.info("Turnstile cleared.")
+            await page.wait_for_selector(BIZ_SEARCH_BUTTON_SELECTOR, timeout=FORM_TIMEOUT)
         except Exception as exc:
-            log.warning("Turnstile wait raised %s — proceeding anyway", exc)
-
-        try:
-            await page.wait_for_selector(
-                CN_INPUT_SELECTOR,
-                state="visible",
-                timeout=FORM_TIMEOUT,
-            )
-            # Brief settle so the Kendo UI layer finishes rendering.
-            await page.wait_for_timeout(500)
-            return True
-        except Exception as exc:
-            log.warning("CN form input never appeared: %s", exc)
+            log.warning("Portal search hub never loaded: %s", exc)
             return False
 
-    async def _submit_search(self, page: Page, control_input) -> None:
-        """Submit the search by pressing Enter on the CN input.
+        # Step 2 — click Business Entity Search to open the form
+        log.debug("Clicking Business Entity Search...")
+        await page.locator(BIZ_SEARCH_BUTTON_SELECTOR).click()
+        await page.wait_for_timeout(1500)  # let SPA render
 
-        Enter is the most reliable trigger on Kendo UI portals and avoids
-        any strict-mode issues with multiple buttons in the DOM.
-        """
+        # Step 3 — click the Control Number tab (try each selector)
+        clicked_tab = False
+        for sel in CN_TAB_SELECTORS:
+            loc = page.locator(sel)
+            try:
+                await loc.first.wait_for(state="visible", timeout=5_000)
+                await loc.first.click()
+                log.debug("Clicked CN tab via: %s", sel)
+                clicked_tab = True
+                await page.wait_for_timeout(1000)
+                break
+            except Exception:
+                continue
+
+        if not clicked_tab:
+            log.warning("Could not find/click the Control Number tab; trying to proceed anyway")
+
+        # Step 4 — wait for the CN text input
+        cn_input = await self._find_cn_input(page)
+        if cn_input is None:
+            # Last resort: dump all visible inputs for diagnostics
+            inputs = await page.locator("input:visible").all()
+            attrs = []
+            for inp in inputs:
+                attrs.append(
+                    f"id={await inp.get_attribute('id')} "
+                    f"name={await inp.get_attribute('name')} "
+                    f"aria-label={await inp.get_attribute('aria-label')} "
+                    f"placeholder={await inp.get_attribute('placeholder')}"
+                )
+            log.warning("CN input not found. Visible inputs: %s", attrs)
+            return False
+
+        log.debug("CN form ready.")
+        return True
+
+    async def _submit_search(self, page: Page, control_input) -> None:
         await control_input.press("Enter")
-        # Wait for either a results table or a 'No Records' message.
         try:
             await page.wait_for_selector(
                 "table tbody tr, text=No Records Available",
                 timeout=NAV_TIMEOUT,
             )
         except Exception:
-            # Fall through — caller will detect the empty/unexpected state.
             await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
 
     async def warmup(self) -> None:
@@ -125,18 +176,18 @@ class TNSOSClient:
             await self._goto(page, self.cfg.warmup_url)
             await page.wait_for_timeout(random.randint(1000, 2000))
 
-        await self._goto_cn_form(page)
+        ready = await self._goto_cn_form(page)
         await page.mouse.move(200, 200)
         await page.mouse.move(400, 400)
-        await page.wait_for_timeout(random.randint(1000, 2000))
-        log.info("Warmup complete. Page title: %s", await page.title())
+        await page.wait_for_timeout(random.randint(800, 1500))
+        log.info("Warmup complete. Page title: %s | Form ready: %s", await page.title(), ready)
 
     async def fetch_control_number(self, cn: int) -> Tuple[str, Optional[Dict]]:
         """Fetch a single control number.
 
         Returns (status, entity) where status is one of:
         - 'found'      -> entity dict is populated
-        - 'not_found'  -> no entity exists for this control number
+        - 'not_found'  -> no entity exists for this CN
         - 'blocked'    -> Cloudflare / WAF block detected
         - 'error'      -> unexpected error
         """
@@ -150,16 +201,16 @@ class TNSOSClient:
                 log.warning("CN %s: form never loaded, skipping", cn_str)
                 return "error", None
 
-            title = await page.title()
-            log.debug("Page title after nav: %s", title)
-
             if await page.locator("text=Cloudflare").first.is_visible():
                 log.warning("Cloudflare block detected for CN %s", cn_str)
                 return "blocked", None
 
-            control_input = page.locator(CN_INPUT_SELECTOR)
-            await control_input.fill(cn_str)
+            control_input = await self._find_cn_input(page)
+            if control_input is None:
+                log.warning("CN %s: could not locate CN input", cn_str)
+                return "error", None
 
+            await control_input.fill(cn_str)
             await self._submit_search(page, control_input)
 
             if await page.locator("text=Cloudflare").first.is_visible():
