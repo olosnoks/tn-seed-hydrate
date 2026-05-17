@@ -86,7 +86,8 @@ class TNSOSClient:
         except Exception as exc:
             log.warning("Screenshot failed: %s", exc)
         try:
-            snippet = await page.evaluate("() => document.documentElement.outerHTML.slice(0, 3000)")
+            # 8000 chars to capture past <head> into <body>
+            snippet = await page.evaluate("() => document.documentElement.outerHTML.slice(0, 8000)")
             log.warning("=== PAGE HTML (%s) ===\n%s", label, snippet)
         except Exception as exc:
             log.warning("HTML dump failed: %s", exc)
@@ -97,15 +98,15 @@ class TNSOSClient:
 
     async def _dismiss_kendo_modals(self, page: Page) -> None:
         """
-        Dismiss any open Kendo modal dialogs that would block pointer events.
+        Dismiss any open Kendo modal dialogs.
 
-        The TN SOS portal occasionally pops up a k-window dialog (session
-        timeout warning, cookie notice, or error popup) after XHRs. While
-        open, a k-overlay div intercepts all pointer events to the rest of
-        the page, causing every subsequent click to time out.
+        IMPORTANT: Only call this during warmup or inside _wait_for_grid_settle
+        (i.e. after a search XHR fires). Do NOT call before submitting a search
+        — the session/terms dialog on first page load uses the same k-window
+        class, and its X button resets the form state when clicked.
 
         Strategy:
-          1. Check if a .k-window is visible at all — bail early if not.
+          1. Check if a .k-window is visible — bail early if not.
           2. Try clicking standard dismiss buttons inside the window.
           3. Fall back to pressing Escape.
           4. Last resort: force-click the overlay to dismiss it.
@@ -155,7 +156,6 @@ class TNSOSClient:
             except Exception:
                 pass
 
-            # If still visible, log and continue — the caller will handle failure
             if await window.is_visible():
                 log.warning("Could not dismiss Kendo modal — proceeding anyway")
                 await self._dump_page_state(page, label="modal-stuck")
@@ -166,18 +166,16 @@ class TNSOSClient:
     async def _load_search_form(self, page: Page) -> bool:
         """
         Navigate to the Business Entity Search form ONCE per session.
-        On subsequent calls, just confirm the CN input is still visible
-        (e.g. after a Clear). Re-navigate only if the input is gone.
+        On subsequent calls, just confirm the CN input is still visible.
+        Re-navigate only if the input is gone.
         """
         if self._form_loaded:
-            # Fast path: just confirm the input is still there
             for sel in CN_INPUT_SELECTORS:
                 try:
                     await page.locator(sel).first.wait_for(state="visible", timeout=2_000)
                     return True
                 except Exception:
                     continue
-            # Input gone — maybe a redirect; re-navigate
             log.warning("CN input disappeared — re-navigating")
             self._form_loaded = False
 
@@ -227,8 +225,6 @@ class TNSOSClient:
 
     async def _clear_form(self, page: Page) -> None:
         """Click the Clear button to reset the form between searches."""
-        # Always dismiss any blocking modal before touching the form
-        await self._dismiss_kendo_modals(page)
         try:
             clear_btn = page.locator('button:has-text("Clear"), input[value="Clear"]').first
             if await clear_btn.is_visible():
@@ -254,9 +250,7 @@ class TNSOSClient:
         await cn_input.type(cn_str, delay=40)   # 40 ms inter-key delay
 
     async def _submit_and_wait(self, page: Page, cn_input) -> None:
-        """
-        Submit the search and wait for Kendo to finish loading.
-        """
+        """Submit the search and wait for Kendo to finish loading."""
         try:
             search_btn = page.locator('button:has-text("Search"), input[value="Search"]').first
             if await search_btn.is_visible():
@@ -273,7 +267,7 @@ class TNSOSClient:
             loading_appeared = True
             log.debug("Kendo loading overlay appeared")
         except Exception:
-            pass  # Fast response or no overlay — proceed anyway
+            pass
 
         if loading_appeared:
             try:
@@ -282,7 +276,6 @@ class TNSOSClient:
             except Exception:
                 log.warning("Kendo loading overlay never cleared — proceeding anyway")
         else:
-            # Brief fixed wait — enough for the XHR to fire and DOM to update
             await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
 
     async def _wait_for_grid_settle(self, page: Page) -> None:
@@ -291,23 +284,21 @@ class TNSOSClient:
           - At least one data row with >= 8 tds is visible, OR
           - The 'No Records Available' text is visible.
 
-        This replaces the unreliable networkidle fallback which fires as soon
-        as the XHR completes but before Angular/Kendo has finished rendering
-        the result rows into the DOM.
+        Modals are dismissed here (after XHR) since that is the only safe
+        time — mid-flight popups like error dialogs should be cleared, but
+        the initial session dialog must have been handled in warmup already.
         """
         deadline = asyncio.get_event_loop().time() + GRID_SETTLE_TIMEOUT / 1000
         while asyncio.get_event_loop().time() < deadline:
-            # Dismiss any modal that may have appeared during the XHR
+            # Dismiss any unexpected modal that appeared after the XHR
             await self._dismiss_kendo_modals(page)
 
-            # Check for the empty-state sentinel first (cheapest path)
             try:
                 if await page.locator("text=No Records Available").first.is_visible():
                     return
             except Exception:
                 pass
 
-            # Check for at least one rendered data row
             try:
                 rows = page.locator("table tbody tr")
                 count = await rows.count()
@@ -316,7 +307,7 @@ class TNSOSClient:
                     if not await row.is_visible():
                         continue
                     if await row.locator("td").count() >= 8:
-                        return  # Grid has data rows — settled
+                        return
             except Exception:
                 pass
 
@@ -331,6 +322,9 @@ class TNSOSClient:
         await page.mouse.move(200, 200)
         await page.mouse.move(400, 400)
         await page.wait_for_timeout(random.randint(800, 1500))
+        # Dismiss any session/terms dialog shown on first page load
+        # BEFORE scanning begins so it doesn't interfere with searches.
+        await self._dismiss_kendo_modals(page)
         log.info("Warmup complete. Page title: %s | Form ready: %s", await page.title(), ready)
 
     async def fetch_control_number(self, cn: int) -> Tuple[str, Optional[Dict]]:
@@ -344,9 +338,6 @@ class TNSOSClient:
                 log.warning("CN %s: form never loaded, skipping", cn_str)
                 return "error", None
 
-            # Dismiss any modal before touching anything on the page
-            await self._dismiss_kendo_modals(page)
-
             if await page.locator("text=Cloudflare").first.is_visible():
                 log.warning("Cloudflare block detected for CN %s", cn_str)
                 return "blocked", None
@@ -358,24 +349,20 @@ class TNSOSClient:
                 log.warning("CN %s: could not locate CN input", cn_str)
                 return "error", None
 
-            # Use click(click_count=3)+type so Kendo/Angular bindings fire
             await self._fill_cn_input(cn_input, cn_str)
             await self._submit_and_wait(page, cn_input)
 
-            # Wait for the grid to reach a definitive rendered state before
-            # attempting to read rows (also dismisses any modal mid-flight).
+            # Wait for grid to settle; also dismisses any mid-flight modals.
             await self._wait_for_grid_settle(page)
 
             if await page.locator("text=Cloudflare").first.is_visible():
                 log.warning("Cloudflare block after search for CN %s", cn_str)
                 return "blocked", None
 
-            # "No Records Available" row is always in DOM — check visibility
             if await page.locator("text=No Records Available").first.is_visible():
                 log.debug("CN %s not found", cn_str)
                 return "not_found", None
 
-            # A real data row has >= 8 tds; the no-data row has 1 colspan td
             rows = page.locator("table tbody tr")
             found_row = None
             for i in range(await rows.count()):
@@ -393,13 +380,14 @@ class TNSOSClient:
                 return "error", None
 
             cells = found_row.locator("td")
-            # Column order: 0=checkbox 1=Control No. 2=Name 3=Other Names
-            #               4=Entity Type 5=Status 6=Formed In 7=Registration Date
-            control_number = (await cells.nth(1).inner_text()).strip()
-            name           = (await cells.nth(2).inner_text()).strip()
-            entity_type    = (await cells.nth(4).inner_text()).strip()
-            status         = (await cells.nth(5).inner_text()).strip()
-            formed_in      = (await cells.nth(6).inner_text()).strip()
+            # Column order (based on screenshot):
+            # 0=Details btn  1=Control No.  2=Name  3=Other Names
+            # 4=Entity Type  5=Status  6=Formed In  7=Registration Date
+            control_number    = (await cells.nth(1).inner_text()).strip()
+            name              = (await cells.nth(2).inner_text()).strip()
+            entity_type       = (await cells.nth(4).inner_text()).strip()
+            status            = (await cells.nth(5).inner_text()).strip()
+            formed_in         = (await cells.nth(6).inner_text()).strip()
             registration_date = (await cells.nth(7).inner_text()).strip()
 
             log.info("CN %s FOUND: %s", cn_str, name)
