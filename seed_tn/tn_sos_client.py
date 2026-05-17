@@ -143,9 +143,6 @@ class TNSOSClient:
           "help"      – modal is an informational/help popup (safe to dismiss & retry)
           "error"     – modal text is something else (server error, etc.)
           None        – no modal visible
-
-        The modal is dismissed after reading its text so the form is
-        left in a clean state for the next search.
         """
         try:
             window = page.locator(KENDO_WINDOW).first
@@ -245,64 +242,39 @@ class TNSOSClient:
 
     async def _fill_cn_input(self, page: Page, cn_input, cn_str: str) -> None:
         """
-        Set the CN value on a Kendo/Angular input by dispatching the exact
-        DOM events Angular's ngModel listens to.
+        Fill the CN input using Playwright's fill() which drives the framework-level
+        ControlValueAccessor that Angular ReactiveFormsModule registers on inputs.
 
-        Playwright's type() fires keydown/keypress/keyup but the Kendo widget
-        built on Angular [(ngModel)] reacts to the 'input' and 'change'
-        synthetic events — not raw key events. Using type() alone leaves
-        Angular's internal model empty, so Search submits an empty form and
-        the site pops the help modal on every CN.
-
-        Strategy:
-          1. Click to focus + triple-click to select-all (clear old value)
-          2. Set input.value via JS (instant, no event noise)
-          3. Dispatch 'input' event  — triggers (ngModelChange) / ngModel update
-          4. Dispatch 'change' event — triggers validators + Kendo's own handler
-          5. Press End to park the caret at the end of the string
+        dispatchEvent('input'/'change') only reaches template-driven ngModel;
+        it does NOT update a FormControl's internal value. fill() is the correct
+        Playwright primitive — it clears the field, sets the value, and triggers
+        the Angular value accessor pipeline in one atomic operation.
         """
         try:
             await cn_input.wait_for(state="visible", timeout=3_000)
         except Exception:
             pass
 
-        await cn_input.click()
-        await cn_input.click(click_count=3)
+        await cn_input.fill(cn_str)
 
-        await page.evaluate(
-            """
-            ([_selector, value]) => {
-                const el = Array.from(document.querySelectorAll('input')).find(i =>
-                    (i.placeholder && i.placeholder.toLowerCase().includes('control')) ||
-                    (i.ariaLabel   && i.ariaLabel.toLowerCase().includes('control'))   ||
-                    (i.name        && i.name.toLowerCase().includes('control'))         ||
-                    (i.id          && i.id.toLowerCase().includes('control'))
-                );
-                if (!el) return;
-                el.focus();
-                el.value = value;
-                el.dispatchEvent(new Event('input',  { bubbles: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-            }
-            """,
-            [None, cn_str],
-        )
-
-        await cn_input.press("End")
-        log.debug("Filled CN input with %s via JS dispatchEvent", cn_str)
+        # Confirm Angular saw the value by reading it back from the DOM
+        actual = await cn_input.input_value()
+        if actual != cn_str:
+            log.warning("fill() value mismatch: expected %r got %r — retrying with type()", cn_str, actual)
+            await cn_input.click(click_count=3)
+            await cn_input.type(cn_str, delay=50)
+        else:
+            log.debug("CN input filled: %r confirmed", cn_str)
 
     async def _submit_and_wait(self, page: Page, cn_input) -> None:
         """Submit the search and wait for Kendo to finish loading."""
-        await page.wait_for_timeout(500)
+        # Give Angular's change detection a full cycle after fill() before submitting.
+        await page.wait_for_timeout(800)
 
-        try:
-            search_btn = page.locator('button:has-text("Search"), input[value="Search"]').first
-            if await search_btn.is_visible():
-                await search_btn.click()
-            else:
-                await cn_input.press("Enter")
-        except Exception:
-            await cn_input.press("Enter")
+        # Press Enter on the input — this fires through Angular's (keydown.enter)
+        # and (ngSubmit) pipeline, which is more reliable than clicking the Search
+        # button directly when the form uses ReactiveFormsModule.
+        await cn_input.press("Enter")
 
         loading_appeared = False
         try:
