@@ -20,9 +20,9 @@ GRID_SETTLE_TIMEOUT = 15_000
 GRID_SETTLE_POLL = 200
 
 # Minimum number of tds (including hidden ones) that a real data row must have.
-# Col layout: 0=hidden id  1=CN  2=Name  3=Other Names  4=Type  5=Status
-#             6=Formed In  7=Reg Date  → 8 total, but some grids omit trailing
-# cols so use 3 as a safe floor that won't match the "No Records" placeholder row.
+# Col layout: 0=Details btn  1=CN  2=Name  3=Other Names  4=Type  5=Status
+#             6=Formed In  7=Reg Date  → 8 total
+# Use 3 as a safe floor that won't match the single-cell "No Records" placeholder.
 ROW_MIN_CELLS = 3
 
 # Direct URL — the CN search form is accessible without any hub navigation.
@@ -50,6 +50,12 @@ NO_RESULT_KEYWORDS = ("no record", "not found", "no result", "no match", "no dat
 # Keywords that indicate an informational/help modal — safe to dismiss and retry
 HELP_MODAL_KEYWORDS = ("search help", "how to use", "to use the search")
 
+# The "No Records Available" text is present in the DOM on initial page load
+# (inside a hidden Kendo placeholder row). We must NEVER check it before the
+# Kendo loading overlay has appeared+cleared, and must always check for real
+# data rows first — a found row takes priority over any no-records text.
+NO_RECORDS_TEXT = "No records available"
+
 # Stealth instance — reuse across calls
 _stealth = Stealth()
 
@@ -64,6 +70,7 @@ class TNSOSClient:
         self._context = None
         self._page: Optional[Page] = None
         self._form_loaded: bool = False  # navigate only once per session
+        self._submitted: bool = False    # tracks whether a search was submitted this cycle
 
     async def close(self) -> None:
         """Cleanly shut down browser and playwright to avoid GC RuntimeError."""
@@ -294,8 +301,11 @@ class TNSOSClient:
         else:
             log.debug("CN input filled: %r confirmed", cn_str)
 
-    async def _submit_and_wait(self, page: Page, cn_input) -> None:
+    async def _submit_and_wait(self, page: Page, cn_input) -> bool:
         """Submit the search and wait for Kendo to finish loading.
+
+        Returns True if the Kendo loading overlay appeared (confirming a real
+        XHR was triggered), False if none of the submit attempts produced one.
 
         Submit strategy (three attempts, first success wins):
           1. Invoke the button's DoSearch_ onclick handler via page.evaluate()
@@ -345,10 +355,18 @@ class TNSOSClient:
             try:
                 search_btn = page.locator('button[id^="Search_"]').first
                 await search_btn.click(force=True, timeout=10_000)
+                submitted = True
                 log.debug("Submitted via force-click on Search button")
             except Exception as exc:
                 log.warning("Force-click submit also failed: %s", exc)
 
+        if not submitted:
+            log.error("All submit attempts failed — cannot proceed")
+            return False
+
+        # Wait for the Kendo loading overlay to appear then clear.
+        # If it never appears within 3s the XHR may have fired synchronously
+        # (or the submit silently failed); fall through to the settle poll.
         loading_appeared = False
         try:
             await page.locator(KENDO_LOADING).first.wait_for(state="visible", timeout=3_000)
@@ -364,7 +382,10 @@ class TNSOSClient:
             except Exception:
                 log.warning("Kendo loading overlay never cleared — proceeding anyway")
         else:
+            log.warning("Kendo loading overlay never appeared — submit may not have fired")
             await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
+
+        return loading_appeared
 
     async def _row_has_data(self, row) -> bool:
         return await row.locator("td").count() >= ROW_MIN_CELLS
@@ -374,16 +395,28 @@ class TNSOSClient:
         page: Page,
         cn_str: str,
         cn_input,
+        loading_appeared: bool,
     ) -> str:
         """
         Poll until the Kendo grid reaches a definitive state. Returns:
           "found"     – a data row with >= ROW_MIN_CELLS tds is present
-          "not_found" – "No Records Available" text OR modal said no records
-          "error"     – modal with unrecognised text appeared
+          "not_found" – grid shows no-records state after a confirmed XHR
+          "error"     – modal with unrecognised text appeared, or submit failed
           "timeout"   – poll loop expired without a definitive state
+
+        IMPORTANT: data rows are checked BEFORE the "No Records Available" text.
+        That placeholder text exists in the DOM on page load and must never be
+        trusted until we have confirmed a real search XHR completed.
         """
         MAX_HELP_RETRIES = 2
         help_retries = 0
+
+        # If the Kendo overlay never appeared the submit likely didn't fire.
+        # Return error immediately instead of misreading the blank initial grid.
+        if not loading_appeared:
+            log.warning("CN %s: submit produced no Kendo overlay — treating as error", cn_str)
+            await self._dump_page_state(page, label=f"cn-{cn_str}-no-overlay")
+            return "error"
 
         deadline = asyncio.get_event_loop().time() + GRID_SETTLE_TIMEOUT / 1000
         while asyncio.get_event_loop().time() < deadline:
@@ -401,19 +434,16 @@ class TNSOSClient:
                     log.warning("CN %s: CN input gone after help modal — giving up", cn_str)
                     return "error"
                 await self._fill_cn_input(page, fresh_input, cn_str)
-                await self._submit_and_wait(page, fresh_input)
+                reloading = await self._submit_and_wait(page, fresh_input)
                 deadline = asyncio.get_event_loop().time() + GRID_SETTLE_TIMEOUT / 1000
+                if not reloading:
+                    return "error"
                 continue
 
             if modal_result is not None:
                 return modal_result
 
-            try:
-                if await page.locator("text=No Records Available").first.is_visible():
-                    return "not_found"
-            except Exception:
-                pass
-
+            # Check for real data rows FIRST — a found row wins over any text.
             try:
                 rows = page.locator("table tbody tr")
                 count = await rows.count()
@@ -424,9 +454,23 @@ class TNSOSClient:
             except Exception:
                 pass
 
+            # Only treat no-records text as authoritative AFTER confirming the
+            # Kendo overlay already appeared+cleared (loading_appeared=True).
+            try:
+                no_rec = page.locator(
+                    "text=No records available, .k-grid-norecords, [class*='norecords']"
+                ).first
+                if await no_rec.is_visible():
+                    log.warning("CN %s: no-records state confirmed", cn_str)
+                    await self._dump_page_state(page, label=f"cn-{cn_str}-not_found")
+                    return "not_found"
+            except Exception:
+                pass
+
             await page.wait_for_timeout(GRID_SETTLE_POLL)
 
         log.warning("Grid did not settle within %dms — proceeding anyway", GRID_SETTLE_TIMEOUT)
+        await self._dump_page_state(page, label=f"cn-{cn_str}-timeout")
         return "timeout"
 
     async def warmup(self) -> None:
@@ -461,9 +505,9 @@ class TNSOSClient:
                 return "error", None
 
             await self._fill_cn_input(page, cn_input, cn_str)
-            await self._submit_and_wait(page, cn_input)
+            loading_appeared = await self._submit_and_wait(page, cn_input)
 
-            grid_state = await self._wait_for_grid_settle(page, cn_str, cn_input)
+            grid_state = await self._wait_for_grid_settle(page, cn_str, cn_input, loading_appeared)
 
             if await page.locator("text=Cloudflare").first.is_visible():
                 log.warning("Cloudflare block after search for CN %s", cn_str)
@@ -475,7 +519,6 @@ class TNSOSClient:
 
             if grid_state in ("error", "timeout"):
                 log.warning("CN %s: grid_state=%s", cn_str, grid_state)
-                await self._dump_page_state(page, label=f"cn-{cn_str}-{grid_state}")
                 return "error", None
 
             rows = page.locator("table tbody tr")
@@ -492,6 +535,15 @@ class TNSOSClient:
                 return "error", None
 
             cells = found_row.locator("td")
+            # Col layout (confirmed from live DOM):
+            #   0 = Details button
+            #   1 = Control Number
+            #   2 = Name
+            #   3 = Other Names
+            #   4 = Entity Type
+            #   5 = Status
+            #   6 = Formed In
+            #   7 = Registration Date
             control_number    = (await cells.nth(1).inner_text()).strip()
             name              = (await cells.nth(2).inner_text()).strip()
             entity_type       = (await cells.nth(4).inner_text()).strip()
