@@ -15,8 +15,8 @@ services:
 
   seed_tn:
     build:
-      context: .
-      dockerfile: Dockerfile.seed
+      context: ./seed_tn
+      dockerfile: Dockerfile
     container_name: tn-seed-hydrate-seed-tn
     env_file: .env
     depends_on:
@@ -25,8 +25,8 @@ services:
 
   hydrate:
     build:
-      context: .
-      dockerfile: Dockerfile.hydrate
+      context: ./hydrate
+      dockerfile: Dockerfile
     container_name: tn-seed-hydrate-hydrate
     env_file: .env
     depends_on:
