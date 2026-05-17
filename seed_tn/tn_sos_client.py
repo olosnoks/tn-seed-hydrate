@@ -4,7 +4,7 @@ import random
 from typing import Tuple, Optional, Dict
 
 from playwright.async_api import async_playwright, Page
-from playwright_stealth import stealth_async
+from playwright_stealth import Stealth
 
 from .config import TNSeedConfig
 
@@ -34,6 +34,9 @@ CN_INPUT_SELECTORS = [
     'input[id*="ontrol"]',
     'input[data-val-property-name*="ile"]',
 ]
+
+# Stealth instance — reuse across calls
+_stealth = Stealth()
 
 
 class TNSOSClient:
@@ -70,8 +73,8 @@ class TNSOSClient:
             timezone_id="America/Chicago",
         )
         self._page = await self._context.new_page()
-        # playwright-stealth 2.x: patch the page, not the browser launch
-        await stealth_async(self._page)
+        # playwright-stealth 2.x: Stealth().use_async(page) patches the page
+        await _stealth.use_async(self._page)
         log.info("Browser ready (stealth mode active).")
         return self._page
 
