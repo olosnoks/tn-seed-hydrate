@@ -17,6 +17,9 @@ WAIT_AFTER_SEARCH = (300, 600)  # ms — tightened from (800, 1500)
 # The actual control-number form lives one level deeper.
 CN_SEARCH_PATH = "/control-number"
 
+# Selector for the control-number input — used as a "form is ready" guard.
+CN_INPUT_SELECTOR = 'input[data-val-property-name="Filenumber"]'
+
 
 class TNSOSClient:
     """Client for Tennessee SOS Business Entity Search (control-number mode)."""
@@ -63,6 +66,27 @@ class TNSOSClient:
         except Exception as exc:
             log.warning("goto(%s) raised %s — continuing anyway", url, exc)
 
+    async def _goto_cn_form(self, page: Page) -> bool:
+        """Navigate to the CN form and wait until the input field is ready.
+
+        Returns True if the form loaded successfully, False otherwise.
+        Navigating fresh each time prevents stale results/detail pages from
+        the previous iteration causing strict-mode violations on the next one.
+        """
+        await self._goto(page, self._cn_form_url)
+        try:
+            await page.wait_for_selector(
+                CN_INPUT_SELECTOR,
+                state="visible",
+                timeout=NAV_TIMEOUT,
+            )
+            # Brief settle so Kendo UI finishes rendering its button layer.
+            await page.wait_for_timeout(500)
+            return True
+        except Exception as exc:
+            log.warning("CN form input never appeared: %s", exc)
+            return False
+
     async def _submit_search(self, page: Page, control_input) -> None:
         """Submit the control-number search form.
 
@@ -91,7 +115,7 @@ class TNSOSClient:
             await self._goto(page, self.cfg.warmup_url)
             await page.wait_for_timeout(random.randint(1000, 2000))
 
-        await self._goto(page, self._cn_form_url)
+        await self._goto_cn_form(page)
         await page.mouse.move(200, 200)
         await page.mouse.move(400, 400)
         await page.wait_for_timeout(random.randint(1000, 2000))
@@ -111,7 +135,12 @@ class TNSOSClient:
         log.info("Fetching CN %s", cn_str)
 
         try:
-            await self._goto(page, self._cn_form_url)
+            # Always navigate to a clean form page before each fetch so that
+            # the previous iteration's results/detail DOM is gone.
+            form_ready = await self._goto_cn_form(page)
+            if not form_ready:
+                log.warning("CN %s: form never loaded, skipping", cn_str)
+                return "error", None
 
             title = await page.title()
             log.debug("Page title after nav: %s", title)
@@ -120,7 +149,7 @@ class TNSOSClient:
                 log.warning("Cloudflare block detected for CN %s", cn_str)
                 return "blocked", None
 
-            control_input = page.locator('input[data-val-property-name="Filenumber"]')
+            control_input = page.locator(CN_INPUT_SELECTOR)
             await control_input.fill(cn_str)
 
             await self._submit_search(page, control_input)
