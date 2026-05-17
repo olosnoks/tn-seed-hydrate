@@ -167,12 +167,12 @@ class TNSOSClient:
         the synthetic `input` / `change` events that Angular two-way binding
         listens to.  We must:
           1. click to focus
-          2. triple-click to select-all (clears previous value)
+          2. click(click_count=3) to select-all (clears previous value)
           3. type() character-by-character — this dispatches real keystroke
              events that Angular picks up
         """
         await cn_input.click()
-        await cn_input.triple_click()
+        await cn_input.click(click_count=3)
         await cn_input.type(cn_str, delay=40)   # 40 ms inter-key delay
 
     async def _submit_and_wait(self, page: Page, cn_input) -> None:
@@ -241,7 +241,7 @@ class TNSOSClient:
                 log.warning("CN %s: could not locate CN input", cn_str)
                 return "error", None
 
-            # Use triple_click+type so Kendo/Angular bindings fire
+            # Use click(click_count=3)+type so Kendo/Angular bindings fire
             await self._fill_cn_input(cn_input, cn_str)
             await self._submit_and_wait(page, cn_input)
 
