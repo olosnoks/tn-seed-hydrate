@@ -2,7 +2,6 @@ import asyncio
 import logging
 import random
 from typing import Tuple, Optional, Dict
-from urllib.parse import urljoin
 
 from playwright.async_api import async_playwright, Page
 
@@ -10,15 +9,18 @@ from .config import TNSeedConfig
 
 log = logging.getLogger(__name__)
 
-NAV_TIMEOUT = 30_000  # ms — hard cap per page.goto
-WAIT_AFTER_SEARCH = (300, 600)  # ms — tightened from (800, 1500)
+NAV_TIMEOUT = 30_000       # ms — hard cap per page.goto
+FORM_TIMEOUT = 45_000      # ms — longer wait; Turnstile can take a moment
+WAIT_AFTER_SEARCH = (800, 1500)  # ms — give results time to render
 
-# The hub landing page just shows a menu of search types.
-# The actual control-number form lives one level deeper.
-CN_SEARCH_PATH = "/control-number"
+# Single-page portal — both Business Name and Control Number inputs live here.
+CN_SEARCH_URL_PATH = "/business-entity-search"
 
-# Selector for the control-number input — used as a "form is ready" guard.
-CN_INPUT_SELECTOR = 'input[data-val-property-name="Filenumber"]'
+# Selector for the Control Number input (identified from live page source).
+CN_INPUT_SELECTOR = 'input[aria-label="Control Number"]'
+
+# Turnstile iframe appears while Cloudflare is verifying the visitor.
+TURNSTILE_SELECTOR = "iframe[src*='challenges.cloudflare.com']"
 
 
 class TNSOSClient:
@@ -33,9 +35,10 @@ class TNSOSClient:
 
     @property
     def _cn_form_url(self) -> str:
-        """URL of the control-number search form (not the hub landing page)."""
         base = self.cfg.target_url.rstrip("/")
-        return base + CN_SEARCH_PATH
+        # Strip any trailing path so we always hit the portal root correctly.
+        # target_url is expected to be https://tncab.tnsos.gov
+        return base + CN_SEARCH_URL_PATH
 
     async def _ensure_browser(self) -> Page:
         if self._page is not None:
@@ -59,7 +62,7 @@ class TNSOSClient:
         return self._page
 
     async def _goto(self, page: Page, url: str) -> None:
-        """Navigate with a hard timeout; fall back gracefully if networkidle times out."""
+        """Navigate with a hard timeout; fall back gracefully on errors."""
         log.debug("Navigating to %s", url)
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
@@ -67,20 +70,30 @@ class TNSOSClient:
             log.warning("goto(%s) raised %s — continuing anyway", url, exc)
 
     async def _goto_cn_form(self, page: Page) -> bool:
-        """Navigate to the CN form and wait until the input field is ready.
+        """Navigate to the search page and wait until the CN input is ready.
 
-        Returns True if the form loaded successfully, False otherwise.
-        Navigating fresh each time prevents stale results/detail pages from
-        the previous iteration causing strict-mode violations on the next one.
+        Returns True if the form loaded successfully, False on timeout.
+        Always navigates fresh so the previous iteration's results DOM is gone.
         """
         await self._goto(page, self._cn_form_url)
+
+        # If Turnstile is present, wait for it to clear before proceeding.
+        try:
+            turnstile = page.locator(TURNSTILE_SELECTOR)
+            if await turnstile.count() > 0:
+                log.info("Turnstile detected — waiting for it to resolve...")
+                await turnstile.wait_for(state="hidden", timeout=FORM_TIMEOUT)
+                log.info("Turnstile cleared.")
+        except Exception as exc:
+            log.warning("Turnstile wait raised %s — proceeding anyway", exc)
+
         try:
             await page.wait_for_selector(
                 CN_INPUT_SELECTOR,
                 state="visible",
-                timeout=NAV_TIMEOUT,
+                timeout=FORM_TIMEOUT,
             )
-            # Brief settle so Kendo UI finishes rendering its button layer.
+            # Brief settle so the Kendo UI layer finishes rendering.
             await page.wait_for_timeout(500)
             return True
         except Exception as exc:
@@ -88,24 +101,21 @@ class TNSOSClient:
             return False
 
     async def _submit_search(self, page: Page, control_input) -> None:
-        """Submit the control-number search form.
+        """Submit the search by pressing Enter on the CN input.
 
-        Prefers pressing Enter on the input (works regardless of how the portal
-        renders its submit element) with a button-click fallback.
+        Enter is the most reliable trigger on Kendo UI portals and avoids
+        any strict-mode issues with multiple buttons in the DOM.
         """
         await control_input.press("Enter")
-        await page.wait_for_timeout(400)
-
-        for selector in [
-            'button[data-val-tooltip="Search"]',
-            'button[title="Search"]',
-            'button[type="submit"]',
-        ]:
-            btn = page.locator(selector)
-            if await btn.count() == 1:
-                log.debug("Submit fallback: clicking %s", selector)
-                await btn.click()
-                return
+        # Wait for either a results table or a 'No Records' message.
+        try:
+            await page.wait_for_selector(
+                "table tbody tr, text=No Records Available",
+                timeout=NAV_TIMEOUT,
+            )
+        except Exception:
+            # Fall through — caller will detect the empty/unexpected state.
+            await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
 
     async def warmup(self) -> None:
         log.info("Starting warmup...")
@@ -135,8 +145,6 @@ class TNSOSClient:
         log.info("Fetching CN %s", cn_str)
 
         try:
-            # Always navigate to a clean form page before each fetch so that
-            # the previous iteration's results/detail DOM is gone.
             form_ready = await self._goto_cn_form(page)
             if not form_ready:
                 log.warning("CN %s: form never loaded, skipping", cn_str)
@@ -153,7 +161,6 @@ class TNSOSClient:
             await control_input.fill(cn_str)
 
             await self._submit_search(page, control_input)
-            await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
 
             if await page.locator("text=Cloudflare").first.is_visible():
                 log.warning("Cloudflare block after search for CN %s", cn_str)
