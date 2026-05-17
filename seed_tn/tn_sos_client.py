@@ -9,23 +9,31 @@ from .config import TNSeedConfig
 
 log = logging.getLogger(__name__)
 
-NAV_TIMEOUT = 30_000    # ms
-FORM_TIMEOUT = 45_000   # ms
-WAIT_AFTER_SEARCH = (800, 1500)  # ms
+NAV_TIMEOUT = 30_000
+FORM_TIMEOUT = 45_000
+WAIT_AFTER_SEARCH = (800, 1500)
 
 PORTAL_SEARCHES_PATH = "/portal/public-searches"
 
-# Clicks this button to open the Business Entity Search form
-BIZ_SEARCH_BUTTON_SELECTOR = 'input[role="button"][aria-label="Business Entity Search"]'
+# Ordered list of selectors to find the 'Business Entity Search' entry point.
+# The portal is a Kendo SPA — the button may be rendered as input, button,
+# anchor, div, or a custom role element.
+BIZ_SEARCH_SELECTORS = [
+    'input[role="button"][aria-label="Business Entity Search"]',
+    'button[aria-label="Business Entity Search"]',
+    '[role="button"][aria-label="Business Entity Search"]',
+    'text="Business Entity Search"',
+    '[title="Business Entity Search"]',
+    '[data-val-tooltip="Business Entity Search"]',
+]
 
-# Ordered list of selectors to find the Control Number input.
-# The form has two visible inputs: one for Name, one for Control Number.
-# We try the most specific selectors first and fall back to position-based.
+# Ordered selectors for the Control Number text input.
 CN_INPUT_SELECTORS = [
     'input[aria-label*="ontrol"]',
     'input[placeholder*="ontrol"]',
-    'input[name*="ontrol"], input[id*="ontrol"]',
-    'input[data-val-property-name*="ile"]',   # Kendo: "Filenumber"
+    'input[name*="ontrol"]',
+    'input[id*="ontrol"]',
+    'input[data-val-property-name*="ile"]',
 ]
 
 
@@ -71,13 +79,59 @@ class TNSOSClient:
         except Exception as exc:
             log.warning("goto(%s) raised %s — continuing", url, exc)
 
-    async def _find_cn_input(self, page: Page):
-        """Return the first visible Control Number input, or None.
+    async def _dump_hub_elements(self, page: Page) -> None:
+        """Log all interactive elements on the hub page for selector diagnostics."""
+        try:
+            # Dump buttons
+            buttons = await page.locator("button, input[type='button'], input[type='submit'], [role='button']").all()
+            log.warning("=== HUB DIAGNOSTIC: %d button-like elements ===", len(buttons))
+            for el in buttons:
+                log.warning(
+                    "  TAG=%s role=%s aria-label=%s title=%s text=%s",
+                    await el.evaluate("e => e.tagName"),
+                    await el.get_attribute("role"),
+                    await el.get_attribute("aria-label"),
+                    await el.get_attribute("title"),
+                    (await el.inner_text())[:60].strip(),
+                )
+            # Dump all elements containing 'Business' in text or attributes
+            biz = await page.locator("[aria-label*='Business'], [title*='Business'], [data-val-tooltip*='Business']").all()
+            log.warning("=== HUB DIAGNOSTIC: %d 'Business' attribute elements ===", len(biz))
+            for el in biz:
+                log.warning(
+                    "  TAG=%s aria-label=%s title=%s tooltip=%s text=%s",
+                    await el.evaluate("e => e.tagName"),
+                    await el.get_attribute("aria-label"),
+                    await el.get_attribute("title"),
+                    await el.get_attribute("data-val-tooltip"),
+                    (await el.inner_text())[:60].strip(),
+                )
+        except Exception as exc:
+            log.warning("Hub diagnostic dump failed: %s", exc)
 
-        Tries specific selectors first, then falls back to inspecting all
-        visible text inputs and picking the second one (Name is first,
-        Control Number is second in the two-field form).
+    async def _click_biz_search(self, page: Page) -> bool:
+        """Find and click the Business Entity Search entry point.
+
+        Tries each known selector in order. If none work, dumps hub
+        diagnostics and returns False.
         """
+        for sel in BIZ_SEARCH_SELECTORS:
+            loc = page.locator(sel).first
+            try:
+                await loc.wait_for(state="visible", timeout=3_000)
+                await loc.click()
+                log.info("Clicked Business Entity Search via: %s", sel)
+                await page.wait_for_timeout(1500)
+                return True
+            except Exception:
+                continue
+
+        log.warning("Could not find Business Entity Search button — dumping hub elements:")
+        await self._dump_hub_elements(page)
+        return False
+
+    async def _find_cn_input(self, page: Page):
+        """Return the Control Number input locator, or None."""
         for sel in CN_INPUT_SELECTORS:
             loc = page.locator(sel).first
             try:
@@ -87,71 +141,50 @@ class TNSOSClient:
             except Exception:
                 continue
 
-        # Position-based fallback: grab all visible text inputs, CN is index 1
+        # Position fallback: second visible text input (Name=0, CN=1)
         try:
             all_inputs = page.locator('input[type="text"]:visible, input:not([type]):visible')
-            count = await all_inputs.count()
-            log.debug("Position fallback: %d visible text inputs found", count)
-            if count >= 2:
-                log.debug("Using input at index 1 (second field) as CN input")
+            if await all_inputs.count() >= 2:
+                log.debug("CN input: using position fallback (index 1)")
                 return all_inputs.nth(1)
-        except Exception as exc:
-            log.warning("Position fallback failed: %s", exc)
+        except Exception:
+            pass
 
         # Diagnostics dump
         try:
             all_inp = await page.locator("input").all()
-            attrs = []
-            for inp in all_inp:
-                attrs.append(
-                    f"type={await inp.get_attribute('type')} "
-                    f"id={await inp.get_attribute('id')} "
-                    f"name={await inp.get_attribute('name')} "
-                    f"aria-label={await inp.get_attribute('aria-label')} "
-                    f"placeholder={await inp.get_attribute('placeholder')} "
-                    f"role={await inp.get_attribute('role')}"
-                )
-            log.warning("CN input not found. All inputs on page: %s", attrs)
+            attrs = [
+                f"type={await i.get_attribute('type')} id={await i.get_attribute('id')} "
+                f"name={await i.get_attribute('name')} aria-label={await i.get_attribute('aria-label')} "
+                f"placeholder={await i.get_attribute('placeholder')} role={await i.get_attribute('role')}"
+                for i in all_inp
+            ]
+            log.warning("CN input not found. All inputs: %s", attrs)
         except Exception:
             pass
 
         return None
 
     async def _goto_cn_form(self, page: Page) -> bool:
-        """Navigate the SPA to the Business Entity Search form.
-
-        Flow:
-          1. goto /portal/public-searches
-          2. click 'Business Entity Search' to render the two-field form
-          3. wait for the Control Number input to be visible
-
-        Returns True if the CN input is ready, False on failure.
-        """
+        """Navigate the SPA to the Business Entity Search form."""
         await self._goto(page, self._portal_url)
 
-        try:
-            await page.wait_for_selector(BIZ_SEARCH_BUTTON_SELECTOR, timeout=FORM_TIMEOUT)
-        except Exception as exc:
-            log.warning("Portal hub never loaded: %s", exc)
+        # Wait for the page to settle enough to find the hub buttons
+        await page.wait_for_timeout(2000)
+
+        clicked = await self._click_biz_search(page)
+        if not clicked:
             return False
-
-        log.debug("Clicking 'Business Entity Search'...")
-        await page.locator(BIZ_SEARCH_BUTTON_SELECTOR).click()
-
-        # Wait for the form to render (SPA — no page reload)
-        await page.wait_for_timeout(1500)
 
         cn_input = await self._find_cn_input(page)
         if cn_input is None:
-            log.warning("CN input not found after opening form")
+            log.warning("CN input not found after opening Business Entity Search form")
             return False
 
-        # Brief settle for any remaining Kendo animation
         await page.wait_for_timeout(300)
         return True
 
     async def _submit_search(self, page: Page, control_input) -> None:
-        """Submit by pressing Enter on the CN input and waiting for results."""
         await control_input.press("Enter")
         try:
             await page.wait_for_selector(
@@ -176,14 +209,6 @@ class TNSOSClient:
         log.info("Warmup complete. Page title: %s | Form ready: %s", await page.title(), ready)
 
     async def fetch_control_number(self, cn: int) -> Tuple[str, Optional[Dict]]:
-        """Fetch a single control number.
-
-        Returns (status, entity) where status is one of:
-        - 'found'      -> entity dict is populated
-        - 'not_found'  -> no entity exists for this CN
-        - 'blocked'    -> Cloudflare / WAF block detected
-        - 'error'      -> unexpected error
-        """
         page = await self._ensure_browser()
         cn_str = f"{cn:09d}"
         log.info("Fetching CN %s", cn_str)
