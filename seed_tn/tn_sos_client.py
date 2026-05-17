@@ -34,6 +34,10 @@ CN_INPUT_SELECTORS = [
 # Kendo grid loading overlay — present while the XHR is in-flight, gone when done.
 KENDO_LOADING = ".k-loading-mask, .k-grid-loading"
 
+# Kendo modal window selectors
+KENDO_WINDOW = ".k-window"
+KENDO_OVERLAY = ".k-overlay"
+
 # Stealth instance — reuse across calls
 _stealth = Stealth()
 
@@ -90,6 +94,74 @@ class TNSOSClient:
             log.warning("Page title=%r url=%s", await page.title(), page.url)
         except Exception:
             pass
+
+    async def _dismiss_kendo_modals(self, page: Page) -> None:
+        """
+        Dismiss any open Kendo modal dialogs that would block pointer events.
+
+        The TN SOS portal occasionally pops up a k-window dialog (session
+        timeout warning, cookie notice, or error popup) after XHRs. While
+        open, a k-overlay div intercepts all pointer events to the rest of
+        the page, causing every subsequent click to time out.
+
+        Strategy:
+          1. Check if a .k-window is visible at all — bail early if not.
+          2. Try clicking standard dismiss buttons inside the window.
+          3. Fall back to pressing Escape.
+          4. Last resort: force-click the overlay to dismiss it.
+        """
+        try:
+            window = page.locator(KENDO_WINDOW).first
+            if not await window.is_visible():
+                return
+
+            log.warning("Kendo modal detected — attempting to dismiss")
+
+            # Try standard close/confirm buttons first
+            dismiss_selectors = [
+                f"{KENDO_WINDOW} button:has-text('Close')",
+                f"{KENDO_WINDOW} button:has-text('OK')",
+                f"{KENDO_WINDOW} button:has-text('Cancel')",
+                f"{KENDO_WINDOW} button:has-text('Dismiss')",
+                f"{KENDO_WINDOW} .k-window-titlebar .k-button",
+                f"{KENDO_WINDOW} .k-window-action",
+            ]
+            for sel in dismiss_selectors:
+                try:
+                    btn = page.locator(sel).first
+                    if await btn.is_visible():
+                        await btn.click(timeout=3_000)
+                        await page.wait_for_timeout(300)
+                        if not await window.is_visible():
+                            log.info("Modal dismissed via button: %s", sel)
+                            return
+                except Exception:
+                    continue
+
+            # Try Escape key
+            await page.keyboard.press("Escape")
+            await page.wait_for_timeout(500)
+            if not await window.is_visible():
+                log.info("Modal dismissed via Escape")
+                return
+
+            # Force-click the overlay as last resort
+            try:
+                overlay = page.locator(KENDO_OVERLAY).first
+                if await overlay.is_visible():
+                    await overlay.click(force=True, timeout=3_000)
+                    await page.wait_for_timeout(300)
+                    log.info("Modal dismissed via overlay force-click")
+            except Exception:
+                pass
+
+            # If still visible, log and continue — the caller will handle failure
+            if await window.is_visible():
+                log.warning("Could not dismiss Kendo modal — proceeding anyway")
+                await self._dump_page_state(page, label="modal-stuck")
+
+        except Exception as exc:
+            log.warning("_dismiss_kendo_modals error: %s", exc)
 
     async def _load_search_form(self, page: Page) -> bool:
         """
@@ -155,6 +227,8 @@ class TNSOSClient:
 
     async def _clear_form(self, page: Page) -> None:
         """Click the Clear button to reset the form between searches."""
+        # Always dismiss any blocking modal before touching the form
+        await self._dismiss_kendo_modals(page)
         try:
             clear_btn = page.locator('button:has-text("Clear"), input[value="Clear"]').first
             if await clear_btn.is_visible():
@@ -223,6 +297,9 @@ class TNSOSClient:
         """
         deadline = asyncio.get_event_loop().time() + GRID_SETTLE_TIMEOUT / 1000
         while asyncio.get_event_loop().time() < deadline:
+            # Dismiss any modal that may have appeared during the XHR
+            await self._dismiss_kendo_modals(page)
+
             # Check for the empty-state sentinel first (cheapest path)
             try:
                 if await page.locator("text=No Records Available").first.is_visible():
@@ -267,6 +344,9 @@ class TNSOSClient:
                 log.warning("CN %s: form never loaded, skipping", cn_str)
                 return "error", None
 
+            # Dismiss any modal before touching anything on the page
+            await self._dismiss_kendo_modals(page)
+
             if await page.locator("text=Cloudflare").first.is_visible():
                 log.warning("Cloudflare block detected for CN %s", cn_str)
                 return "blocked", None
@@ -283,7 +363,7 @@ class TNSOSClient:
             await self._submit_and_wait(page, cn_input)
 
             # Wait for the grid to reach a definitive rendered state before
-            # attempting to read rows. networkidle fires too early on this SPA.
+            # attempting to read rows (also dismisses any modal mid-flight).
             await self._wait_for_grid_settle(page)
 
             if await page.locator("text=Cloudflare").first.is_visible():
