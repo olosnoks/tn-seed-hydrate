@@ -367,6 +367,18 @@ class TNSOSClient:
     async def _row_has_data(self, row) -> bool:
         return await row.locator("td").count() >= ROW_MIN_CELLS
 
+    async def _find_data_row(self, page: Page):
+        """Return the first tbody row with >= ROW_MIN_CELLS tds, or None."""
+        try:
+            rows = page.locator("table tbody tr")
+            for i in range(await rows.count()):
+                row = rows.nth(i)
+                if await self._row_has_data(row):
+                    return row
+        except Exception:
+            pass
+        return None
+
     async def _wait_for_grid_settle(
         self,
         page: Page,
@@ -377,12 +389,14 @@ class TNSOSClient:
         """
         Poll until the Kendo grid reaches a definitive state. Returns:
           "found"     – a data row with >= ROW_MIN_CELLS tds is present
-          "not_found" – grid confirmed no-records after a real XHR
+          "not_found" – XHR completed but no qualifying rows exist
           "error"     – unrecognised modal, or submit never fired
           "timeout"   – poll loop expired
 
-        Data rows are checked BEFORE no-records text because that placeholder
-        exists in the DOM on initial page load.
+        NOT_FOUND is inferred purely by the absence of qualifying td rows after
+        the Kendo loading overlay clears. We do NOT rely on .k-grid-norecords
+        or any no-records DOM element because those nodes are present in the DOM
+        on initial page load and fire false positives.
         """
         MAX_HELP_RETRIES = 2
         help_retries = 0
@@ -416,23 +430,20 @@ class TNSOSClient:
             if modal_result is not None:
                 return modal_result
 
-            # Check for real data rows first.
+            # If the loading overlay is gone, the XHR has settled — check rows now.
+            overlay_gone = True
             try:
-                rows = page.locator("table tbody tr")
-                for i in range(await rows.count()):
-                    if await self._row_has_data(rows.nth(i)):
-                        return "found"
+                overlay_gone = not await page.locator(KENDO_LOADING).first.is_visible()
             except Exception:
                 pass
 
-            # No-records text is only authoritative after a confirmed XHR.
-            try:
-                no_rec = page.locator(".k-grid-norecords, [class*='norecords']").first
-                if await no_rec.is_visible():
-                    log.warning("CN %s: no-records confirmed", cn_str)
-                    return "not_found"
-            except Exception:
-                pass
+            if overlay_gone:
+                row = await self._find_data_row(page)
+                if row is not None:
+                    return "found"
+                # Overlay gone + no qualifying rows = genuine empty result.
+                log.debug("CN %s: overlay cleared, no data rows — not_found", cn_str)
+                return "not_found"
 
             await page.wait_for_timeout(GRID_SETTLE_POLL)
 
@@ -488,14 +499,7 @@ class TNSOSClient:
                 log.warning("CN %s: grid_state=%s", cn_str, grid_state)
                 return "error", None
 
-            rows = page.locator("table tbody tr")
-            found_row = None
-            for i in range(await rows.count()):
-                row = rows.nth(i)
-                if await self._row_has_data(row):
-                    found_row = row
-                    break
-
+            found_row = await self._find_data_row(page)
             if found_row is None:
                 log.warning("CN %s: grid_state=found but row gone on scrape", cn_str)
                 await self._dump_page_state(page, label=f"cn-{cn_str}-unexpected")
