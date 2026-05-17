@@ -50,12 +50,6 @@ NO_RESULT_KEYWORDS = ("no record", "not found", "no result", "no match", "no dat
 # Keywords that indicate an informational/help modal — safe to dismiss and retry
 HELP_MODAL_KEYWORDS = ("search help", "how to use", "to use the search")
 
-# The "No Records Available" text is present in the DOM on initial page load
-# (inside a hidden Kendo placeholder row). We must NEVER check it before the
-# Kendo loading overlay has appeared+cleared, and must always check for real
-# data rows first — a found row takes priority over any no-records text.
-NO_RECORDS_TEXT = "No records available"
-
 # Stealth instance — reuse across calls
 _stealth = Stealth()
 
@@ -69,8 +63,7 @@ class TNSOSClient:
         self._browser = None
         self._context = None
         self._page: Optional[Page] = None
-        self._form_loaded: bool = False  # navigate only once per session
-        self._submitted: bool = False    # tracks whether a search was submitted this cycle
+        self._form_loaded: bool = False
 
     async def close(self) -> None:
         """Cleanly shut down browser and playwright to avoid GC RuntimeError."""
@@ -143,9 +136,7 @@ class TNSOSClient:
             pass
 
     async def _dismiss_modal(self, page: Page) -> None:
-        """
-        Close a visible k-window by any means. Call only AFTER reading its text.
-        """
+        """Close a visible k-window by any means. Call only AFTER reading its text."""
         window = page.locator(KENDO_WINDOW).first
         for sel in [
             f"{KENDO_WINDOW} button:has-text('Close')",
@@ -202,7 +193,6 @@ class TNSOSClient:
                 await self._dismiss_modal(page)
                 return "help"
 
-            # Unknown modal — log it, dismiss, treat as error
             await self._dump_page_state(page, label="modal-unknown")
             await self._dismiss_modal(page)
             return "error"
@@ -214,8 +204,7 @@ class TNSOSClient:
     async def _load_search_form(self, page: Page) -> bool:
         """
         Navigate to the Business Entity Search form ONCE per session.
-        On subsequent calls, just confirm the CN input is still visible.
-        Re-navigate only if the input is gone.
+        Re-navigate only if the CN input disappears.
         """
         if self._form_loaded:
             for sel in CN_INPUT_SELECTORS:
@@ -282,10 +271,7 @@ class TNSOSClient:
             pass
 
     async def _fill_cn_input(self, page: Page, cn_input, cn_str: str) -> None:
-        """
-        Fill the CN input using Playwright's fill() which drives the framework-level
-        ControlValueAccessor that Angular ReactiveFormsModule registers on inputs.
-        """
+        """Fill the CN input, falling back to type() if fill() doesn't stick."""
         try:
             await cn_input.wait_for(state="visible", timeout=3_000)
         except Exception:
@@ -295,50 +281,43 @@ class TNSOSClient:
 
         actual = await cn_input.input_value()
         if actual != cn_str:
-            log.warning("fill() value mismatch: expected %r got %r — retrying with type()", cn_str, actual)
+            log.warning("fill() mismatch: expected %r got %r — retrying with type()", cn_str, actual)
             await cn_input.click(click_count=3)
             await cn_input.type(cn_str, delay=50)
         else:
             log.debug("CN input filled: %r confirmed", cn_str)
 
     async def _submit_and_wait(self, page: Page, cn_input) -> bool:
-        """Submit the search and wait for Kendo to finish loading.
+        """Trigger the search and wait for the Kendo grid to respond.
 
-        Returns True if the Kendo loading overlay appeared (confirming a real
-        XHR was triggered), False if none of the submit attempts produced one.
+        Returns True if the Kendo loading overlay appeared (real XHR fired).
 
-        Submit strategy (three attempts, first success wins):
-          1. Invoke the button's DoSearch_ onclick handler via page.evaluate()
-          2. Press Enter on the focused CN input
-          3. force-click the Search button
+        Submit attempts in order:
+          1. btn.onclick() — calls the DoSearch_ handler directly, no regex needed
+          2. Enter key on the CN input
+          3. Normal click on the Search button
         """
         await page.wait_for_timeout(800)
 
         submitted = False
 
-        # Attempt 1: call DoSearch_ directly via the button's onclick attribute.
+        # Attempt 1: invoke the button's onclick handler directly.
         try:
             called = await page.evaluate(
-                """
-                () => {
+                """() => {
                     const btn = document.querySelector('button[id^="Search_"]');
-                    if (!btn) return false;
-                    const match = (btn.getAttribute('onclick') || '').match(/DoSearch_(\\w+)/);
-                    if (!match) return false;
-                    const fn = window['DoSearch_' + match[1]];
-                    if (typeof fn !== 'function') return false;
-                    fn();
+                    if (!btn || typeof btn.onclick !== 'function') return false;
+                    btn.onclick();
                     return true;
-                }
-                """
+                }"""
             )
             if called:
                 submitted = True
-                log.debug("Submitted via DoSearch_ evaluate()")
+                log.debug("Submitted via btn.onclick()")
             else:
-                log.warning("DoSearch_ evaluate returned false — button or handler not found")
+                log.warning("btn.onclick() returned false — trying fallbacks")
         except Exception as exc:
-            log.warning("DoSearch_ evaluate failed: %s", exc)
+            log.warning("btn.onclick() evaluate failed: %s", exc)
 
         # Attempt 2: press Enter on the CN input.
         if not submitted:
@@ -350,23 +329,21 @@ class TNSOSClient:
             except Exception as exc:
                 log.warning("Enter-key submit failed: %s", exc)
 
-        # Attempt 3: force-click the Search button.
+        # Attempt 3: normal click on the Search button.
         if not submitted:
             try:
                 search_btn = page.locator('button[id^="Search_"]').first
-                await search_btn.click(force=True, timeout=10_000)
+                await search_btn.click(timeout=10_000)
                 submitted = True
-                log.debug("Submitted via force-click on Search button")
+                log.debug("Submitted via button click")
             except Exception as exc:
-                log.warning("Force-click submit also failed: %s", exc)
+                log.warning("Button click submit failed: %s", exc)
 
         if not submitted:
-            log.error("All submit attempts failed — cannot proceed")
+            log.error("All submit attempts failed")
             return False
 
-        # Wait for the Kendo loading overlay to appear then clear.
-        # If it never appears within 3s the XHR may have fired synchronously
-        # (or the submit silently failed); fall through to the settle poll.
+        # Wait for Kendo loading overlay to appear then clear.
         loading_appeared = False
         try:
             await page.locator(KENDO_LOADING).first.wait_for(state="visible", timeout=3_000)
@@ -400,21 +377,18 @@ class TNSOSClient:
         """
         Poll until the Kendo grid reaches a definitive state. Returns:
           "found"     – a data row with >= ROW_MIN_CELLS tds is present
-          "not_found" – grid shows no-records state after a confirmed XHR
-          "error"     – modal with unrecognised text appeared, or submit failed
-          "timeout"   – poll loop expired without a definitive state
+          "not_found" – grid confirmed no-records after a real XHR
+          "error"     – unrecognised modal, or submit never fired
+          "timeout"   – poll loop expired
 
-        IMPORTANT: data rows are checked BEFORE the "No Records Available" text.
-        That placeholder text exists in the DOM on page load and must never be
-        trusted until we have confirmed a real search XHR completed.
+        Data rows are checked BEFORE no-records text because that placeholder
+        exists in the DOM on initial page load.
         """
         MAX_HELP_RETRIES = 2
         help_retries = 0
 
-        # If the Kendo overlay never appeared the submit likely didn't fire.
-        # Return error immediately instead of misreading the blank initial grid.
         if not loading_appeared:
-            log.warning("CN %s: submit produced no Kendo overlay — treating as error", cn_str)
+            log.warning("CN %s: no Kendo overlay — submit likely failed", cn_str)
             await self._dump_page_state(page, label=f"cn-{cn_str}-no-overlay")
             return "error"
 
@@ -427,11 +401,10 @@ class TNSOSClient:
                     log.warning("CN %s: help modal appeared %d times — giving up", cn_str, help_retries + 1)
                     return "error"
                 help_retries += 1
-                log.info("CN %s: re-filling and re-submitting after help modal (attempt %d)", cn_str, help_retries)
+                log.info("CN %s: re-submitting after help modal (attempt %d)", cn_str, help_retries)
                 await page.wait_for_timeout(800)
                 fresh_input = await self._find_cn_input(page)
                 if fresh_input is None:
-                    log.warning("CN %s: CN input gone after help modal — giving up", cn_str)
                     return "error"
                 await self._fill_cn_input(page, fresh_input, cn_str)
                 reloading = await self._submit_and_wait(page, fresh_input)
@@ -443,33 +416,27 @@ class TNSOSClient:
             if modal_result is not None:
                 return modal_result
 
-            # Check for real data rows FIRST — a found row wins over any text.
+            # Check for real data rows first.
             try:
                 rows = page.locator("table tbody tr")
-                count = await rows.count()
-                for i in range(count):
-                    row = rows.nth(i)
-                    if await self._row_has_data(row):
+                for i in range(await rows.count()):
+                    if await self._row_has_data(rows.nth(i)):
                         return "found"
             except Exception:
                 pass
 
-            # Only treat no-records text as authoritative AFTER confirming the
-            # Kendo overlay already appeared+cleared (loading_appeared=True).
+            # No-records text is only authoritative after a confirmed XHR.
             try:
-                no_rec = page.locator(
-                    "text=No records available, .k-grid-norecords, [class*='norecords']"
-                ).first
+                no_rec = page.locator(".k-grid-norecords, [class*='norecords']").first
                 if await no_rec.is_visible():
-                    log.warning("CN %s: no-records state confirmed", cn_str)
-                    await self._dump_page_state(page, label=f"cn-{cn_str}-not_found")
+                    log.warning("CN %s: no-records confirmed", cn_str)
                     return "not_found"
             except Exception:
                 pass
 
             await page.wait_for_timeout(GRID_SETTLE_POLL)
 
-        log.warning("Grid did not settle within %dms — proceeding anyway", GRID_SETTLE_TIMEOUT)
+        log.warning("Grid did not settle within %dms", GRID_SETTLE_TIMEOUT)
         await self._dump_page_state(page, label=f"cn-{cn_str}-timeout")
         return "timeout"
 
@@ -535,15 +502,8 @@ class TNSOSClient:
                 return "error", None
 
             cells = found_row.locator("td")
-            # Col layout (confirmed from live DOM):
-            #   0 = Details button
-            #   1 = Control Number
-            #   2 = Name
-            #   3 = Other Names
-            #   4 = Entity Type
-            #   5 = Status
-            #   6 = Formed In
-            #   7 = Registration Date
+            # Col layout: 0=Details btn  1=CN  2=Name  3=Other Names
+            #             4=Type  5=Status  6=Formed In  7=Reg Date
             control_number    = (await cells.nth(1).inner_text()).strip()
             name              = (await cells.nth(2).inner_text()).strip()
             entity_type       = (await cells.nth(4).inner_text()).strip()
