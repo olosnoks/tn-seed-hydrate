@@ -239,7 +239,9 @@ class TNSOSClient:
             clear_btn = page.locator('button:has-text("Clear"), input[value="Clear"]').first
             if await clear_btn.is_visible():
                 await clear_btn.click()
-                await page.wait_for_timeout(400)
+                # Increased wait: Angular tears down + re-hydrates the form after Clear.
+                # 400ms was not enough; 800ms gives the ngModel bindings time to settle.
+                await page.wait_for_timeout(800)
         except Exception:
             pass
 
@@ -261,6 +263,11 @@ class TNSOSClient:
 
     async def _submit_and_wait(self, page: Page, cn_input) -> None:
         """Submit the search and wait for Kendo to finish loading."""
+        # Brief pause after filling so Angular's ngModel change detection
+        # propagates before we click Search. Without this, Search fires
+        # before Angular has registered the value, triggering the help modal.
+        await page.wait_for_timeout(500)
+
         try:
             search_btn = page.locator('button:has-text("Search"), input[value="Search"]').first
             if await search_btn.is_visible():
@@ -324,9 +331,15 @@ class TNSOSClient:
                 help_retries += 1
                 log.info("CN %s: re-filling and re-submitting after help modal (attempt %d)", cn_str, help_retries)
                 # Give Angular a moment to fully hydrate before we try again
-                await page.wait_for_timeout(600)
-                await self._fill_cn_input(cn_input, cn_str)
-                await self._submit_and_wait(page, cn_input)
+                await page.wait_for_timeout(800)
+                # Re-fetch a fresh locator — the DOM node may have been replaced
+                # during Clear/re-hydration; the old cn_input handle can be stale.
+                fresh_input = await self._find_cn_input(page)
+                if fresh_input is None:
+                    log.warning("CN %s: CN input gone after help modal — giving up", cn_str)
+                    return "error"
+                await self._fill_cn_input(fresh_input, cn_str)
+                await self._submit_and_wait(page, fresh_input)
                 # Reset deadline after each retry so we get a full poll window
                 deadline = asyncio.get_event_loop().time() + GRID_SETTLE_TIMEOUT / 1000
                 continue
@@ -385,9 +398,11 @@ class TNSOSClient:
 
             await self._clear_form(page)
 
+            # Re-fetch a fresh locator after Clear — Angular re-renders the input
+            # and the old locator may point to a detached DOM node.
             cn_input = await self._find_cn_input(page)
             if cn_input is None:
-                log.warning("CN %s: could not locate CN input", cn_str)
+                log.warning("CN %s: could not locate CN input after clear", cn_str)
                 return "error", None
 
             await self._fill_cn_input(cn_input, cn_str)
