@@ -12,7 +12,7 @@ log = logging.getLogger(__name__)
 
 NAV_TIMEOUT = 45_000
 FORM_TIMEOUT = 30_000
-SPA_HYDRATION_WAIT = 3_000
+SPA_BOOTSTRAP_WAIT = 4_000   # wait for Angular JS to finish bootstrapping the page
 WAIT_AFTER_SEARCH = (800, 1500)
 
 # Grid settle: how long to poll for a settled grid state (ms)
@@ -195,7 +195,7 @@ class TNSOSClient:
         except Exception as exc:
             log.warning("goto raised %s — continuing", exc)
 
-        await page.wait_for_timeout(SPA_HYDRATION_WAIT)
+        await page.wait_for_timeout(SPA_BOOTSTRAP_WAIT)
 
         for sel in CN_INPUT_SELECTORS:
             try:
@@ -239,33 +239,60 @@ class TNSOSClient:
             clear_btn = page.locator('button:has-text("Clear"), input[value="Clear"]').first
             if await clear_btn.is_visible():
                 await clear_btn.click()
-                # Increased wait: Angular tears down + re-hydrates the form after Clear.
-                # 400ms was not enough; 800ms gives the ngModel bindings time to settle.
                 await page.wait_for_timeout(800)
         except Exception:
             pass
 
-    async def _fill_cn_input(self, cn_input, cn_str: str) -> None:
+    async def _fill_cn_input(self, page: Page, cn_input, cn_str: str) -> None:
         """
-        Properly set value on a Kendo/Angular input.
+        Set the CN value on a Kendo/Angular input by dispatching the exact
+        DOM events Angular's ngModel listens to.
 
-        `page.fill()` sets the DOM value directly but does NOT dispatch
-        the synthetic `input` / `change` events that Angular two-way binding
-        listens to.  We must:
-          1. click to focus
-          2. click(click_count=3) to select-all (clears previous value)
-          3. type() character-by-character — this dispatches real keystroke
-             events that Angular picks up
+        Playwright's type() fires keydown/keypress/keyup but the Kendo widget
+        built on Angular [(ngModel)] reacts to the 'input' and 'change'
+        synthetic events — not raw key events. Using type() alone leaves
+        Angular's internal model empty, so Search submits an empty form and
+        the site pops the help modal on every CN.
+
+        Strategy:
+          1. Click to focus + triple-click to select-all (clear old value)
+          2. Set input.value via JS (instant, no event noise)
+          3. Dispatch 'input' event  — triggers (ngModelChange) / ngModel update
+          4. Dispatch 'change' event — triggers validators + Kendo's own handler
+          5. Press End to park the caret at the end of the string
         """
+        try:
+            await cn_input.wait_for(state="visible", timeout=3_000)
+        except Exception:
+            pass
+
         await cn_input.click()
         await cn_input.click(click_count=3)
-        await cn_input.type(cn_str, delay=40)   # 40 ms inter-key delay
+
+        await page.evaluate(
+            """
+            ([_selector, value]) => {
+                const el = Array.from(document.querySelectorAll('input')).find(i =>
+                    (i.placeholder && i.placeholder.toLowerCase().includes('control')) ||
+                    (i.ariaLabel   && i.ariaLabel.toLowerCase().includes('control'))   ||
+                    (i.name        && i.name.toLowerCase().includes('control'))         ||
+                    (i.id          && i.id.toLowerCase().includes('control'))
+                );
+                if (!el) return;
+                el.focus();
+                el.value = value;
+                el.dispatchEvent(new Event('input',  { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+            """,
+            [None, cn_str],
+        )
+
+        await cn_input.press("End")
+        log.debug("Filled CN input with %s via JS dispatchEvent", cn_str)
 
     async def _submit_and_wait(self, page: Page, cn_input) -> None:
         """Submit the search and wait for Kendo to finish loading."""
-        # Brief pause after filling so Angular's ngModel change detection
-        # propagates before we click Search. Without this, Search fires
-        # before Angular has registered the value, triggering the help modal.
         await page.wait_for_timeout(500)
 
         try:
@@ -277,7 +304,6 @@ class TNSOSClient:
         except Exception:
             await cn_input.press("Enter")
 
-        # Wait for loading mask to appear (confirms XHR fired)
         loading_appeared = False
         try:
             await page.locator(KENDO_LOADING).first.wait_for(state="visible", timeout=3_000)
@@ -307,21 +333,12 @@ class TNSOSClient:
           "not_found" – "No Records Available" text OR modal said no records
           "error"     – modal with unrecognised text appeared
           "timeout"   – poll loop expired without a definitive state
-
-        Key insight: the site fires a k-window modal as the result
-        notification for empty searches. We must READ the modal text
-        before dismissing it — its content IS the result signal.
-
-        When a "Search Help" informational modal appears it means Angular
-        hadn't finished binding the input when Search was clicked.  In
-        that case we re-fill the CN and re-submit (up to MAX_HELP_RETRIES).
         """
         MAX_HELP_RETRIES = 2
         help_retries = 0
 
         deadline = asyncio.get_event_loop().time() + GRID_SETTLE_TIMEOUT / 1000
         while asyncio.get_event_loop().time() < deadline:
-            # Check for modal FIRST — read its text, then dismiss
             modal_result = await self._check_kendo_modal(page)
 
             if modal_result == "help":
@@ -330,31 +347,25 @@ class TNSOSClient:
                     return "error"
                 help_retries += 1
                 log.info("CN %s: re-filling and re-submitting after help modal (attempt %d)", cn_str, help_retries)
-                # Give Angular a moment to fully hydrate before we try again
                 await page.wait_for_timeout(800)
-                # Re-fetch a fresh locator — the DOM node may have been replaced
-                # during Clear/re-hydration; the old cn_input handle can be stale.
                 fresh_input = await self._find_cn_input(page)
                 if fresh_input is None:
                     log.warning("CN %s: CN input gone after help modal — giving up", cn_str)
                     return "error"
-                await self._fill_cn_input(fresh_input, cn_str)
+                await self._fill_cn_input(page, fresh_input, cn_str)
                 await self._submit_and_wait(page, fresh_input)
-                # Reset deadline after each retry so we get a full poll window
                 deadline = asyncio.get_event_loop().time() + GRID_SETTLE_TIMEOUT / 1000
                 continue
 
             if modal_result is not None:
                 return modal_result
 
-            # Check for the inline "No Records Available" text in the grid
             try:
                 if await page.locator("text=No Records Available").first.is_visible():
                     return "not_found"
             except Exception:
                 pass
 
-            # Check for a populated data row
             try:
                 rows = page.locator("table tbody tr")
                 count = await rows.count()
@@ -398,17 +409,14 @@ class TNSOSClient:
 
             await self._clear_form(page)
 
-            # Re-fetch a fresh locator after Clear — Angular re-renders the input
-            # and the old locator may point to a detached DOM node.
             cn_input = await self._find_cn_input(page)
             if cn_input is None:
                 log.warning("CN %s: could not locate CN input after clear", cn_str)
                 return "error", None
 
-            await self._fill_cn_input(cn_input, cn_str)
+            await self._fill_cn_input(page, cn_input, cn_str)
             await self._submit_and_wait(page, cn_input)
 
-            # Wait for grid to reach a definitive state
             grid_state = await self._wait_for_grid_settle(page, cn_str, cn_input)
 
             if await page.locator("text=Cloudflare").first.is_visible():
@@ -424,7 +432,6 @@ class TNSOSClient:
                 await self._dump_page_state(page, label=f"cn-{cn_str}-{grid_state}")
                 return "error", None
 
-            # grid_state == "found" — scrape the first data row
             rows = page.locator("table tbody tr")
             found_row = None
             for i in range(await rows.count()):
@@ -442,9 +449,8 @@ class TNSOSClient:
                 return "error", None
 
             cells = found_row.locator("td")
-            # Column order (confirmed from screenshot):
-            # 0=Details btn  1=Control No.  2=Name  3=Other Names
-            # 4=Entity Type  5=Status  6=Formed In  7=Registration Date
+            # Column order: 0=Details btn  1=Control No.  2=Name  3=Other Names
+            #               4=Entity Type  5=Status  6=Formed In  7=Registration Date
             control_number    = (await cells.nth(1).inner_text()).strip()
             name              = (await cells.nth(2).inner_text()).strip()
             entity_type       = (await cells.nth(4).inner_text()).strip()
