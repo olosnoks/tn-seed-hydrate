@@ -280,7 +280,7 @@ class TNSOSClient:
         # Press Enter on the input — this fires through Angular's (keydown.enter)
         # and (ngSubmit) pipeline, which is more reliable than clicking the Search
         # button directly when the form uses ReactiveFormsModule.
-        await cn_input.press("Enter")
+        search_btn = page.locator('button[id^="Search_"]').first         await search_btn.click()
 
         loading_appeared = False
         try:
