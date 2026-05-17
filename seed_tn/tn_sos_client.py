@@ -2,31 +2,64 @@ import asyncio
 import random
 from typing import Tuple, Optional, Dict
 
+from playwright.async_api import async_playwright, Page
+
 from .config import TNSeedConfig
 
 
 class TNSOSClient:
-    """Thin client responsible for talking to the TN SOS Business Entity Search.
+    """Client for Tennessee SOS Business Entity Search (control-number mode).
 
-    This is intentionally minimal: it owns the browser/session lifecycle and knows
-    how to submit a control-number search and interpret the result shape. The
-    seed orchestration lives in main.py / control_queue.py.
+    This implementation uses Playwright in async mode. It is intentionally
+    conservative: one browser/context/page per client, sequential requests per
+    chunk, jittered delays, and simple Cloudflare / "no records" detection.
+
+    You will likely tune selectors and anti-bot behavior once you see it run
+    against the live site.
     """
 
     def __init__(self, cfg: TNSeedConfig):
         self.cfg = cfg
-        # TODO: initialize Playwright / Camoufox browser and session pool here
-        # e.g., start one browser per container and reuse a single context/page
-        # for the whole chunk, or a small pool if you want parallel tabs.
+        self._playwright = None
+        self._browser = None
+        self._context = None
+        self._page: Optional[Page] = None
+
+    async def _ensure_browser(self) -> Page:
+        if self._page is not None:
+            return self._page
+
+        # Start Playwright and a Firefox browser; Chromium is more common but
+        # Firefox can sometimes look a bit more "real" to certain bot checks.
+        self._playwright = await async_playwright().start()
+        self._browser = await self._playwright.firefox.launch(headless=False)
+
+        # Basic, human-ish defaults; tweak as needed.
+        self._context = await self._browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) "
+                "Gecko/20100101 Firefox/135.0"
+            ),
+            viewport={"width": 1280, "height": 720},
+        )
+        self._page = await self._context.new_page()
+        return self._page
 
     async def warmup(self) -> None:
-        """Perform any warmup navigation (portal landing, cookies, etc.).
+        """Perform warmup navigation and allow Cloudflare to do its thing."""
+        page = await self._ensure_browser()
 
-        Called once per chunk before individual control-number searches. Keep it
-        fast and idempotent.
-        """
-        # TODO: open self.cfg.warmup_url and then navigate to self.cfg.target_url
-        return None
+        # Hit the portal, then the target search page.
+        if self.cfg.warmup_url:
+            await page.goto(self.cfg.warmup_url, wait_until="networkidle")
+            await page.wait_for_timeout(random.randint(1000, 2000))
+
+        await page.goto(self.cfg.target_url, wait_until="networkidle")
+
+        # Small scroll + pause to look more like a human.
+        await page.mouse.move(200, 200)
+        await page.mouse.move(400, 400)
+        await page.wait_for_timeout(random.randint(1000, 2000))
 
     async def fetch_control_number(self, cn: int) -> Tuple[str, Optional[Dict]]:
         """Fetch a single control number.
@@ -34,37 +67,75 @@ class TNSOSClient:
         Returns (status, entity) where status is one of:
         - 'found'      -> entity dict is populated
         - 'not_found'  -> no entity exists for this control number
-        - 'blocked'    -> WAF / captcha / unexpected access-denied page
-        - 'error'      -> transient error, HTML captured by diagnostics
-
-        The entity dict must be compatible with db.upsert_entity().
+        - 'blocked'    -> Cloudflare / WAF block detected
+        - 'error'      -> unexpected error
         """
-        # The TN SOS UI expects a 9-digit, zero-padded string, e.g. 002039656.
+        page = await self._ensure_browser()
         cn_str = f"{cn:09d}"
 
-        # TODO: implement real scraping logic:
-        #  - go to self.cfg.target_url
-        #  - fill the control-number input with cn_str
-        #  - click Search
-        #  - detect result vs "No records available" vs block
-        #  - if found, click Details (if necessary) and normalize fields into
-        #    an entity dict like:
-        #    {
-        #        "control_number": cn_str,
-        #        "name": ...,
-        #        "status": ...,
-        #        "entity_type": ...,
-        #        "formed_in": ...,
-        #        "registration_date": ...,
-        #        "principal_address": ...,
-        #        "mailing_address": ...,
-        #        "registered_agent_name": ...,
-        #        "registered_agent_address": ...,
-        #        "raw_source_url": current_page_url,
-        #    }
+        try:
+            # Always start from the search page to keep DOM expectations simple.
+            await page.goto(self.cfg.target_url, wait_until="networkidle")
 
-        # For now, return a stub so the rest of the pipeline can be tested.
-        return "not_found", None
+            # Cloudflare / access-denied quick check.
+            if await page.locator("text=Cloudflare").first.is_visible():
+                return "blocked", None
+
+            # Fill the control-number input. The id is GUID-ish, but
+            # data-val-property-name="Filenumber" is stable across loads.
+            control_input = page.locator('input[data-val-property-name="Filenumber"]')
+            await control_input.fill(cn_str)
+
+            # Click Search.
+            await page.get_by_role("button", name="Search").click()
+            await page.wait_for_timeout(random.randint(800, 1500))
+
+            # Check for Cloudflare again after the request.
+            if await page.locator("text=Cloudflare").first.is_visible():
+                return "blocked", None
+
+            # Detect "No Records Available" in the results table.
+            no_records = page.locator("text=No Records Available")
+            if await no_records.first.is_visible():
+                return "not_found", None
+
+            # Otherwise, assume at least one row exists. For now, just parse
+            # the first row of the results table without clicking Details.
+            row = page.locator("table tbody tr").first
+            if not await row.is_visible():
+                # Unexpected shape; treat as error so the caller can log HTML.
+                return "error", None
+
+            cells = row.locator("td")
+
+            # Based on the screenshot: [Details] | Control No. | Name |
+            # Other Names Used | Entity Type | Status | Formed In | Registration Date
+            control_number = (await cells.nth(1).inner_text()).strip()
+            name = (await cells.nth(2).inner_text()).strip()
+            entity_type = (await cells.nth(4).inner_text()).strip()
+            status = (await cells.nth(5).inner_text()).strip()
+            formed_in = (await cells.nth(6).inner_text()).strip()
+            registration_date = (await cells.nth(7).inner_text()).strip()
+
+            entity = {
+                "control_number": control_number or cn_str,
+                "name": name,
+                "status": status,
+                "entity_type": entity_type,
+                "formed_in": formed_in,
+                "registration_date": registration_date or None,
+                "principal_address": None,
+                "mailing_address": None,
+                "registered_agent_name": None,
+                "registered_agent_address": None,
+                "raw_source_url": page.url,
+            }
+
+            return "found", entity
+
+        except Exception:
+            # Let the caller log HTML / error details; classify as error.
+            return "error", None
 
     async def delay(self) -> None:
         ms = random.randint(self.cfg.delay_min_ms, self.cfg.delay_max_ms)

@@ -19,9 +19,10 @@ async def process_chunk(cfg: TNSeedConfig):
     client = TNSOSClient(cfg)
     await client.warmup()
 
-    async with asyncio.TaskGroup() as tg:
-        for cn in rng:
-            tg.create_task(handle_control_number(cfg, client, cn))
+    # Process sequentially for now. Once the basic behavior is stable you can
+    # reintroduce concurrency and multiple client instances per container.
+    for cn in rng:
+        await handle_control_number(cfg, client, cn)
     return True
 
 
