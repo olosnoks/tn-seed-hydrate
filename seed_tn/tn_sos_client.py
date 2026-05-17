@@ -19,6 +19,12 @@ WAIT_AFTER_SEARCH = (800, 1500)
 GRID_SETTLE_TIMEOUT = 15_000
 GRID_SETTLE_POLL = 200
 
+# Minimum number of tds (including hidden ones) that a real data row must have.
+# Col layout: 0=hidden id  1=CN  2=Name  3=Other Names  4=Type  5=Status
+#             6=Formed In  7=Reg Date  → 8 total, but some grids omit trailing
+# cols so use 3 as a safe floor that won't match the "No Records" placeholder row.
+ROW_MIN_CELLS = 3
+
 # Direct URL — the CN search form is accessible without any hub navigation.
 BSEARCH_URL = "https://tncab.tnsos.gov/portal/business-entity-search"
 
@@ -293,6 +299,14 @@ class TNSOSClient:
         else:
             await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
 
+    async def _row_has_data(self, row) -> bool:
+        """
+        Return True if this tbody row looks like a real data row.
+        Kendo always injects a single-cell 'No Records Available' placeholder row;
+        real rows have >= ROW_MIN_CELLS tds (counting hidden ones).
+        """
+        return await row.locator("td").count() >= ROW_MIN_CELLS
+
     async def _wait_for_grid_settle(
         self,
         page: Page,
@@ -301,7 +315,7 @@ class TNSOSClient:
     ) -> str:
         """
         Poll until the Kendo grid reaches a definitive state. Returns:
-          "found"     – a data row with >=8 tds is visible
+          "found"     – a data row with >= ROW_MIN_CELLS tds is present
           "not_found" – "No Records Available" text OR modal said no records
           "error"     – modal with unrecognised text appeared
           "timeout"   – poll loop expired without a definitive state
@@ -343,9 +357,7 @@ class TNSOSClient:
                 count = await rows.count()
                 for i in range(count):
                     row = rows.nth(i)
-                    if not await row.is_visible():
-                        continue
-                    if await row.locator("td").count() >= 8:
+                    if await self._row_has_data(row):
                         return "found"
             except Exception:
                 pass
@@ -404,14 +416,12 @@ class TNSOSClient:
                 await self._dump_page_state(page, label=f"cn-{cn_str}-{grid_state}")
                 return "error", None
 
+            # Find the first real data row
             rows = page.locator("table tbody tr")
             found_row = None
             for i in range(await rows.count()):
                 row = rows.nth(i)
-                if not await row.is_visible():
-                    continue
-                cells = row.locator("td")
-                if await cells.count() >= 8:
+                if await self._row_has_data(row):
                     found_row = row
                     break
 
@@ -421,8 +431,15 @@ class TNSOSClient:
                 return "error", None
 
             cells = found_row.locator("td")
-            # Column order: 0=Details btn  1=Control No.  2=Name  3=Other Names
-            #               4=Entity Type  5=Status  6=Formed In  7=Registration Date
+            # Confirmed column layout from live DOM inspection:
+            #   0 = hidden internal DB id  (display:none — skip)
+            #   1 = Control Number
+            #   2 = Name
+            #   3 = Other Names
+            #   4 = Entity Type
+            #   5 = Status
+            #   6 = Formed In
+            #   7 = Registration Date
             control_number    = (await cells.nth(1).inner_text()).strip()
             name              = (await cells.nth(2).inner_text()).strip()
             entity_type       = (await cells.nth(4).inner_text()).strip()
