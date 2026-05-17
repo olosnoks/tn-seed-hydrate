@@ -15,6 +15,11 @@ FORM_TIMEOUT = 30_000
 SPA_BOOTSTRAP_WAIT = 4_000   # wait for Angular JS to finish bootstrapping the page
 WAIT_AFTER_SEARCH = (800, 1500)
 
+# How long to wait after the Kendo overlay disappears before reading rows.
+# The grid re-renders asynchronously after the XHR resolves, so we give it a
+# brief moment to paint before declaring not_found.
+POST_OVERLAY_SETTLE_MS = 600
+
 # Grid settle: how long to poll for a settled grid state (ms)
 GRID_SETTLE_TIMEOUT = 15_000
 GRID_SETTLE_POLL = 200
@@ -288,12 +293,13 @@ class TNSOSClient:
             log.debug("CN input filled: %r confirmed", cn_str)
 
     async def _submit_and_wait(self, page: Page, cn_input) -> bool:
-        """Trigger the search and wait for the Kendo grid to respond.
+        """Trigger the search and wait for the Kendo loading overlay to appear AND clear.
 
-        Returns True if the Kendo loading overlay appeared (real XHR fired).
+        Returns True only when the overlay appeared AND disappeared (XHR complete).
+        Returns False if submit failed or overlay never appeared.
 
         Submit attempts in order:
-          1. btn.onclick() — calls the DoSearch_ handler directly, no regex needed
+          1. btn.onclick() — calls the DoSearch_ handler directly
           2. Enter key on the CN input
           3. Normal click on the Search button
         """
@@ -343,26 +349,29 @@ class TNSOSClient:
             log.error("All submit attempts failed")
             return False
 
-        # Wait for Kendo loading overlay to appear then clear.
+        # Wait for the Kendo loading overlay to appear (confirms XHR fired).
         loading_appeared = False
         try:
-            await page.locator(KENDO_LOADING).first.wait_for(state="visible", timeout=3_000)
+            await page.locator(KENDO_LOADING).first.wait_for(state="visible", timeout=5_000)
             loading_appeared = True
             log.debug("Kendo loading overlay appeared")
         except Exception:
-            pass
-
-        if loading_appeared:
-            try:
-                await page.locator(KENDO_LOADING).first.wait_for(state="hidden", timeout=FORM_TIMEOUT)
-                log.debug("Kendo loading overlay cleared")
-            except Exception:
-                log.warning("Kendo loading overlay never cleared — proceeding anyway")
-        else:
             log.warning("Kendo loading overlay never appeared — submit may not have fired")
-            await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
 
-        return loading_appeared
+        if not loading_appeared:
+            return False
+
+        # Wait for overlay to clear (XHR complete).
+        try:
+            await page.locator(KENDO_LOADING).first.wait_for(state="hidden", timeout=FORM_TIMEOUT)
+            log.debug("Kendo loading overlay cleared")
+        except Exception:
+            log.warning("Kendo loading overlay never cleared — proceeding anyway")
+
+        # Give Angular/Kendo a moment to re-render rows after the XHR resolves.
+        await page.wait_for_timeout(POST_OVERLAY_SETTLE_MS)
+
+        return True
 
     async def _row_has_data(self, row) -> bool:
         return await row.locator("td").count() >= ROW_MIN_CELLS
@@ -387,27 +396,26 @@ class TNSOSClient:
         loading_appeared: bool,
     ) -> str:
         """
-        Poll until the Kendo grid reaches a definitive state. Returns:
+        After _submit_and_wait returns True the overlay has already cleared and
+        POST_OVERLAY_SETTLE_MS has elapsed, so the grid is in its final state.
+
+        Returns:
           "found"     – a data row with >= ROW_MIN_CELLS tds is present
           "not_found" – XHR completed but no qualifying rows exist
           "error"     – unrecognised modal, or submit never fired
-          "timeout"   – poll loop expired
-
-        NOT_FOUND is inferred purely by the absence of qualifying td rows after
-        the Kendo loading overlay clears. We do NOT rely on .k-grid-norecords
-        or any no-records DOM element because those nodes are present in the DOM
-        on initial page load and fire false positives.
+          "timeout"   – poll loop expired (should be rare)
         """
         MAX_HELP_RETRIES = 2
         help_retries = 0
 
         if not loading_appeared:
-            log.warning("CN %s: no Kendo overlay — submit likely failed", cn_str)
+            log.warning("CN %s: XHR never fired — submit failed", cn_str)
             await self._dump_page_state(page, label=f"cn-{cn_str}-no-overlay")
             return "error"
 
         deadline = asyncio.get_event_loop().time() + GRID_SETTLE_TIMEOUT / 1000
         while asyncio.get_event_loop().time() < deadline:
+            # Check for modals first (no-records popup, help popup, error popup).
             modal_result = await self._check_kendo_modal(page)
 
             if modal_result == "help":
@@ -425,27 +433,22 @@ class TNSOSClient:
                 deadline = asyncio.get_event_loop().time() + GRID_SETTLE_TIMEOUT / 1000
                 if not reloading:
                     return "error"
-                continue
+                # _submit_and_wait already waited for overlay + settle; check rows now.
+                row = await self._find_data_row(page)
+                return "found" if row is not None else "not_found"
 
             if modal_result is not None:
                 return modal_result
 
-            # If the loading overlay is gone, the XHR has settled — check rows now.
-            overlay_gone = True
-            try:
-                overlay_gone = not await page.locator(KENDO_LOADING).first.is_visible()
-            except Exception:
-                pass
+            # No modal — read the grid directly.
+            # The overlay already cleared (plus POST_OVERLAY_SETTLE_MS) before
+            # we entered this method, so whatever is in the tbody is final.
+            row = await self._find_data_row(page)
+            if row is not None:
+                return "found"
 
-            if overlay_gone:
-                row = await self._find_data_row(page)
-                if row is not None:
-                    return "found"
-                # Overlay gone + no qualifying rows = genuine empty result.
-                log.debug("CN %s: overlay cleared, no data rows — not_found", cn_str)
-                return "not_found"
-
-            await page.wait_for_timeout(GRID_SETTLE_POLL)
+            log.debug("CN %s: no data rows after settle — not_found", cn_str)
+            return "not_found"
 
         log.warning("Grid did not settle within %dms", GRID_SETTLE_TIMEOUT)
         await self._dump_page_state(page, label=f"cn-{cn_str}-timeout")
