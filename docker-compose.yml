@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   postgres:
     image: postgres:16
@@ -15,8 +13,8 @@ services:
 
   seed_tn:
     build:
-      context: ./seed_tn
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: seed_tn/Dockerfile
     container_name: tn-seed-hydrate-seed-tn
     env_file: .env
     depends_on:
@@ -25,8 +23,8 @@ services:
 
   hydrate:
     build:
-      context: ./hydrate
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: hydrate/Dockerfile
     container_name: tn-seed-hydrate-hydrate
     env_file: .env
     depends_on:
