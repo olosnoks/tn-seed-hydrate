@@ -16,7 +16,7 @@ SPA_HYDRATION_WAIT = 3_000
 WAIT_AFTER_SEARCH = (800, 1500)
 
 # Direct URL — the CN search form is accessible without any hub navigation.
-BIZ_SEARCH_URL = "https://tncab.tnsos.gov/portal/business-entity-search"
+BSEARCH_URL = "https://tncab.tnsos.gov/portal/business-entity-search"
 
 # Selectors for the Control Number input.
 CN_INPUT_SELECTORS = [
@@ -28,7 +28,6 @@ CN_INPUT_SELECTORS = [
 ]
 
 # Kendo grid loading overlay — present while the XHR is in-flight, gone when done.
-# We wait for it to appear (search started) then disappear (results ready).
 KENDO_LOADING = ".k-loading-mask, .k-grid-loading"
 
 # Stealth instance — reuse across calls
@@ -44,6 +43,7 @@ class TNSOSClient:
         self._browser = None
         self._context = None
         self._page: Optional[Page] = None
+        self._form_loaded: bool = False  # navigate only once per session
 
     async def _ensure_browser(self) -> Page:
         if self._page is not None:
@@ -89,12 +89,25 @@ class TNSOSClient:
 
     async def _load_search_form(self, page: Page) -> bool:
         """
-        Navigate directly to the Business Entity Search form and wait for
-        the Control Number input to be visible.
+        Navigate to the Business Entity Search form ONCE per session.
+        On subsequent calls, just confirm the CN input is still visible
+        (e.g. after a Clear). Re-navigate only if the input is gone.
         """
-        log.debug("Navigating to %s", BIZ_SEARCH_URL)
+        if self._form_loaded:
+            # Fast path: just confirm the input is still there
+            for sel in CN_INPUT_SELECTORS:
+                try:
+                    await page.locator(sel).first.wait_for(state="visible", timeout=2_000)
+                    return True
+                except Exception:
+                    continue
+            # Input gone — maybe a redirect; re-navigate
+            log.warning("CN input disappeared — re-navigating")
+            self._form_loaded = False
+
+        log.debug("Navigating to %s", BSEARCH_URL)
         try:
-            await page.goto(BIZ_SEARCH_URL, wait_until="networkidle", timeout=NAV_TIMEOUT)
+            await page.goto(BSEARCH_URL, wait_until="networkidle", timeout=NAV_TIMEOUT)
         except Exception as exc:
             log.warning("goto raised %s — continuing", exc)
 
@@ -104,6 +117,7 @@ class TNSOSClient:
             try:
                 await page.locator(sel).first.wait_for(state="visible", timeout=3_000)
                 log.debug("CN input visible via selector: %s", sel)
+                self._form_loaded = True
                 return True
             except Exception:
                 continue
@@ -141,21 +155,29 @@ class TNSOSClient:
             clear_btn = page.locator('button:has-text("Clear"), input[value="Clear"]').first
             if await clear_btn.is_visible():
                 await clear_btn.click()
-                await page.wait_for_timeout(300)
+                await page.wait_for_timeout(400)
         except Exception:
             pass
+
+    async def _fill_cn_input(self, cn_input, cn_str: str) -> None:
+        """
+        Properly set value on a Kendo/Angular input.
+
+        `page.fill()` sets the DOM value directly but does NOT dispatch
+        the synthetic `input` / `change` events that Angular two-way binding
+        listens to.  We must:
+          1. click to focus
+          2. triple-click to select-all (clears previous value)
+          3. type() character-by-character — this dispatches real keystroke
+             events that Angular picks up
+        """
+        await cn_input.click()
+        await cn_input.triple_click()
+        await cn_input.type(cn_str, delay=40)   # 40 ms inter-key delay
 
     async def _submit_and_wait(self, page: Page, cn_input) -> None:
         """
         Submit the search and wait for Kendo to finish loading.
-
-        Strategy:
-          1. Click Search (or press Enter)
-          2. Wait up to 2 s for the Kendo loading overlay to appear
-             (fast grids may skip this — that’s fine, we just continue)
-          3. Wait for the loading overlay to disappear — this is when
-             results (or "No Records Available") are actually in the DOM
-          4. Hard fallback: if no overlay ever showed, wait for networkidle
         """
         try:
             search_btn = page.locator('button:has-text("Search"), input[value="Search"]').first
@@ -166,24 +188,23 @@ class TNSOSClient:
         except Exception:
             await cn_input.press("Enter")
 
-        # Step 2: wait for loading mask to appear (confirms the XHR fired)
+        # Wait for loading mask to appear (confirms XHR fired)
         loading_appeared = False
         try:
-            await page.locator(KENDO_LOADING).first.wait_for(state="visible", timeout=2_000)
+            await page.locator(KENDO_LOADING).first.wait_for(state="visible", timeout=3_000)
             loading_appeared = True
             log.debug("Kendo loading overlay appeared")
         except Exception:
             pass  # Fast response or no overlay — proceed anyway
 
         if loading_appeared:
-            # Step 3: wait for it to go away — results are ready
             try:
                 await page.locator(KENDO_LOADING).first.wait_for(state="hidden", timeout=FORM_TIMEOUT)
                 log.debug("Kendo loading overlay cleared")
             except Exception:
                 log.warning("Kendo loading overlay never cleared — proceeding anyway")
         else:
-            # Step 4: fallback — brief networkidle wait
+            # Fallback: brief networkidle or fixed wait
             try:
                 await page.wait_for_load_state("networkidle", timeout=10_000)
             except Exception:
@@ -214,45 +235,50 @@ class TNSOSClient:
                 return "blocked", None
 
             await self._clear_form(page)
+
             cn_input = await self._find_cn_input(page)
             if cn_input is None:
                 log.warning("CN %s: could not locate CN input", cn_str)
                 return "error", None
 
-            await cn_input.fill(cn_str)
+            # Use triple_click+type so Kendo/Angular bindings fire
+            await self._fill_cn_input(cn_input, cn_str)
             await self._submit_and_wait(page, cn_input)
 
             if await page.locator("text=Cloudflare").first.is_visible():
                 log.warning("Cloudflare block after search for CN %s", cn_str)
                 return "blocked", None
 
-            # Check no-results FIRST — this row is always in the DOM;
-            # we need to confirm it’s visible (i.e. Kendo is showing it).
+            # "No Records Available" row is always in DOM — check visibility
             if await page.locator("text=No Records Available").first.is_visible():
                 log.debug("CN %s not found", cn_str)
                 return "not_found", None
 
-            # Look for a real data row — one that has a td with actual text content
-            row = page.locator("table tbody tr").first
-            if not await row.is_visible():
-                log.warning("CN %s: grid has no visible rows after search", cn_str)
+            # A real data row has >= 8 tds; the no-data row has 1 colspan td
+            rows = page.locator("table tbody tr")
+            found_row = None
+            for i in range(await rows.count()):
+                row = rows.nth(i)
+                if not await row.is_visible():
+                    continue
+                cells = row.locator("td")
+                if await cells.count() >= 8:
+                    found_row = row
+                    break
+
+            if found_row is None:
+                log.warning("CN %s: no data rows found (grid still empty)", cn_str)
                 await self._dump_page_state(page, label=f"cn-{cn_str}-unexpected")
                 return "error", None
 
-            cells = row.locator("td")
-            cell_count = await cells.count()
-            if cell_count < 8:
-                log.warning("CN %s: only %d cells in row (expected 8+), dumping", cn_str, cell_count)
-                await self._dump_page_state(page, label=f"cn-{cn_str}-cols")
-                return "error", None
-
+            cells = found_row.locator("td")
             # Column order: 0=checkbox 1=Control No. 2=Name 3=Other Names
             #               4=Entity Type 5=Status 6=Formed In 7=Registration Date
             control_number = (await cells.nth(1).inner_text()).strip()
-            name = (await cells.nth(2).inner_text()).strip()
-            entity_type = (await cells.nth(4).inner_text()).strip()
-            status = (await cells.nth(5).inner_text()).strip()
-            formed_in = (await cells.nth(6).inner_text()).strip()
+            name           = (await cells.nth(2).inner_text()).strip()
+            entity_type    = (await cells.nth(4).inner_text()).strip()
+            status         = (await cells.nth(5).inner_text()).strip()
+            formed_in      = (await cells.nth(6).inner_text()).strip()
             registration_date = (await cells.nth(7).inner_text()).strip()
 
             log.info("CN %s FOUND: %s", cn_str, name)
@@ -272,7 +298,7 @@ class TNSOSClient:
             }
 
         except Exception as exc:
-            log.error("CN %s error: %s", cn_str, exc)
+            log.error("CN %s error: %s", cn_str, exc, exc_info=True)
             return "error", None
 
     async def delay(self) -> None:
