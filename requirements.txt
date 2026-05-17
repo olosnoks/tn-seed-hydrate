@@ -1,4 +1,4 @@
 psycopg2-binary
 asyncio
 playwright
-playwright-stealth
+playwright-stealth==2.0.3

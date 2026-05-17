@@ -4,7 +4,7 @@ import random
 from typing import Tuple, Optional, Dict
 
 from playwright.async_api import async_playwright, Page
-from playwright_stealth import stealth_async
+from playwright_stealth import Stealth
 
 from .config import TNSeedConfig
 
@@ -17,8 +17,6 @@ WAIT_AFTER_SEARCH = (800, 1500)
 PORTAL_SEARCHES_PATH = "/portal/public-searches"
 
 # Ordered list of selectors to find the 'Business Entity Search' entry point.
-# The portal is a Kendo SPA — the button may be rendered as input, button,
-# anchor, div, or a custom role element.
 BIZ_SEARCH_SELECTORS = [
     'input[role="button"][aria-label="Business Entity Search"]',
     'button[aria-label="Business Entity Search"]',
@@ -36,6 +34,9 @@ CN_INPUT_SELECTORS = [
     'input[id*="ontrol"]',
     'input[data-val-property-name*="ile"]',
 ]
+
+# Stealth instance (v2 API — configure once, reuse)
+_stealth = Stealth()
 
 
 class TNSOSClient:
@@ -58,9 +59,12 @@ class TNSOSClient:
 
         log.info("Launching headless Firefox...")
         self._playwright = await async_playwright().start()
-        self._browser = await self._playwright.firefox.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage"],
+        # Use stealth v2: launch browser via Stealth context manager
+        self._browser = await _stealth.use_async(
+            self._playwright.firefox.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage"],
+            )
         )
         self._context = await self._browser.new_context(
             user_agent=(
@@ -72,8 +76,6 @@ class TNSOSClient:
             timezone_id="America/Chicago",
         )
         self._page = await self._context.new_page()
-        # Apply stealth patches to evade Cloudflare Turnstile bot detection
-        await stealth_async(self._page)
         log.info("Browser ready (stealth mode active).")
         return self._page
 
@@ -87,7 +89,6 @@ class TNSOSClient:
     async def _dump_hub_elements(self, page: Page) -> None:
         """Log all interactive elements on the hub page for selector diagnostics."""
         try:
-            # Dump buttons
             buttons = await page.locator("button, input[type='button'], input[type='submit'], [role='button']").all()
             log.warning("=== HUB DIAGNOSTIC: %d button-like elements ===", len(buttons))
             for el in buttons:
@@ -99,7 +100,6 @@ class TNSOSClient:
                     await el.get_attribute("title"),
                     (await el.inner_text())[:60].strip(),
                 )
-            # Dump all elements containing 'Business' in text or attributes
             biz = await page.locator("[aria-label*='Business'], [title*='Business'], [data-val-tooltip*='Business']").all()
             log.warning("=== HUB DIAGNOSTIC: %d 'Business' attribute elements ===", len(biz))
             for el in biz:
@@ -115,11 +115,7 @@ class TNSOSClient:
             log.warning("Hub diagnostic dump failed: %s", exc)
 
     async def _click_biz_search(self, page: Page) -> bool:
-        """Find and click the Business Entity Search entry point.
-
-        Tries each known selector in order. If none work, dumps hub
-        diagnostics and returns False.
-        """
+        """Find and click the Business Entity Search entry point."""
         for sel in BIZ_SEARCH_SELECTORS:
             loc = page.locator(sel).first
             try:
@@ -146,7 +142,6 @@ class TNSOSClient:
             except Exception:
                 continue
 
-        # Position fallback: second visible text input (Name=0, CN=1)
         try:
             all_inputs = page.locator('input[type="text"]:visible, input:not([type]):visible')
             if await all_inputs.count() >= 2:
@@ -155,7 +150,6 @@ class TNSOSClient:
         except Exception:
             pass
 
-        # Diagnostics dump
         try:
             all_inp = await page.locator("input").all()
             attrs = [
@@ -173,8 +167,6 @@ class TNSOSClient:
     async def _goto_cn_form(self, page: Page) -> bool:
         """Navigate the SPA to the Business Entity Search form."""
         await self._goto(page, self._portal_url)
-
-        # Wait for the page to settle enough to find the hub buttons
         await page.wait_for_timeout(2000)
 
         clicked = await self._click_biz_search(page)
