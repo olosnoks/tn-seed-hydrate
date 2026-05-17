@@ -19,7 +19,6 @@ WAIT_AFTER_SEARCH = (800, 1500)
 BIZ_SEARCH_URL = "https://tncab.tnsos.gov/portal/business-entity-search"
 
 # Selectors for the Control Number input.
-# The screenshot shows placeholder="Control Number" — that's the primary target.
 CN_INPUT_SELECTORS = [
     'input[placeholder="Control Number"]',
     'input[placeholder*="ontrol"]',
@@ -27,6 +26,10 @@ CN_INPUT_SELECTORS = [
     'input[name*="ontrol"]',
     'input[id*="ontrol"]',
 ]
+
+# Kendo grid loading overlay — present while the XHR is in-flight, gone when done.
+# We wait for it to appear (search started) then disappear (results ready).
+KENDO_LOADING = ".k-loading-mask, .k-grid-loading"
 
 # Stealth instance — reuse across calls
 _stealth = Stealth()
@@ -97,7 +100,6 @@ class TNSOSClient:
 
         await page.wait_for_timeout(SPA_HYDRATION_WAIT)
 
-        # Verify the CN input is on screen
         for sel in CN_INPUT_SELECTORS:
             try:
                 await page.locator(sel).first.wait_for(state="visible", timeout=3_000)
@@ -120,7 +122,6 @@ class TNSOSClient:
             except Exception:
                 continue
 
-        # Fallback: log all inputs for diagnostics
         try:
             all_inp = await page.locator("input").all()
             attrs = [
@@ -144,8 +145,18 @@ class TNSOSClient:
         except Exception:
             pass
 
-    async def _submit_search(self, page: Page, cn_input) -> None:
-        """Click Search (or press Enter) and wait for results to render."""
+    async def _submit_and_wait(self, page: Page, cn_input) -> None:
+        """
+        Submit the search and wait for Kendo to finish loading.
+
+        Strategy:
+          1. Click Search (or press Enter)
+          2. Wait up to 2 s for the Kendo loading overlay to appear
+             (fast grids may skip this — that’s fine, we just continue)
+          3. Wait for the loading overlay to disappear — this is when
+             results (or "No Records Available") are actually in the DOM
+          4. Hard fallback: if no overlay ever showed, wait for networkidle
+        """
         try:
             search_btn = page.locator('button:has-text("Search"), input[value="Search"]').first
             if await search_btn.is_visible():
@@ -155,13 +166,28 @@ class TNSOSClient:
         except Exception:
             await cn_input.press("Enter")
 
+        # Step 2: wait for loading mask to appear (confirms the XHR fired)
+        loading_appeared = False
         try:
-            await page.wait_for_selector(
-                "table tbody tr, text=No Records Available",
-                timeout=FORM_TIMEOUT,
-            )
+            await page.locator(KENDO_LOADING).first.wait_for(state="visible", timeout=2_000)
+            loading_appeared = True
+            log.debug("Kendo loading overlay appeared")
         except Exception:
-            await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
+            pass  # Fast response or no overlay — proceed anyway
+
+        if loading_appeared:
+            # Step 3: wait for it to go away — results are ready
+            try:
+                await page.locator(KENDO_LOADING).first.wait_for(state="hidden", timeout=FORM_TIMEOUT)
+                log.debug("Kendo loading overlay cleared")
+            except Exception:
+                log.warning("Kendo loading overlay never cleared — proceeding anyway")
+        else:
+            # Step 4: fallback — brief networkidle wait
+            try:
+                await page.wait_for_load_state("networkidle", timeout=10_000)
+            except Exception:
+                await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
 
     async def warmup(self) -> None:
         log.info("Starting warmup...")
@@ -178,7 +204,6 @@ class TNSOSClient:
         log.info("Fetching CN %s", cn_str)
 
         try:
-            # Load (or reload) the search form
             form_ready = await self._load_search_form(page)
             if not form_ready:
                 log.warning("CN %s: form never loaded, skipping", cn_str)
@@ -188,7 +213,6 @@ class TNSOSClient:
                 log.warning("Cloudflare block detected for CN %s", cn_str)
                 return "blocked", None
 
-            # Clear any previous search, fill CN, submit
             await self._clear_form(page)
             cn_input = await self._find_cn_input(page)
             if cn_input is None:
@@ -196,26 +220,34 @@ class TNSOSClient:
                 return "error", None
 
             await cn_input.fill(cn_str)
-            await self._submit_search(page, cn_input)
+            await self._submit_and_wait(page, cn_input)
 
             if await page.locator("text=Cloudflare").first.is_visible():
                 log.warning("Cloudflare block after search for CN %s", cn_str)
                 return "blocked", None
 
+            # Check no-results FIRST — this row is always in the DOM;
+            # we need to confirm it’s visible (i.e. Kendo is showing it).
             if await page.locator("text=No Records Available").first.is_visible():
                 log.debug("CN %s not found", cn_str)
                 return "not_found", None
 
+            # Look for a real data row — one that has a td with actual text content
             row = page.locator("table tbody tr").first
             if not await row.is_visible():
-                log.warning("CN %s: unexpected page shape", cn_str)
+                log.warning("CN %s: grid has no visible rows after search", cn_str)
                 await self._dump_page_state(page, label=f"cn-{cn_str}-unexpected")
                 return "error", None
 
             cells = row.locator("td")
-            # Column order from screenshot:
-            # 0=checkbox, 1=Control No., 2=Name, 3=Other Names Used,
-            # 4=Entity Type, 5=Status, 6=Formed In, 7=Registration Date
+            cell_count = await cells.count()
+            if cell_count < 8:
+                log.warning("CN %s: only %d cells in row (expected 8+), dumping", cn_str, cell_count)
+                await self._dump_page_state(page, label=f"cn-{cn_str}-cols")
+                return "error", None
+
+            # Column order: 0=checkbox 1=Control No. 2=Name 3=Other Names
+            #               4=Entity Type 5=Status 6=Formed In 7=Registration Date
             control_number = (await cells.nth(1).inner_text()).strip()
             name = (await cells.nth(2).inner_text()).strip()
             entity_type = (await cells.nth(4).inner_text()).strip()
