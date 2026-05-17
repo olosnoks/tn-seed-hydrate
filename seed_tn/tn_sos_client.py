@@ -52,6 +52,35 @@ class TNSOSClient:
         except Exception as exc:
             log.warning("goto(%s) raised %s — continuing anyway", url, exc)
 
+    async def _click_search(self, page: Page) -> None:
+        """Click the Search submit button, avoiding other buttons that fuzzy-match 'Search'.
+
+        The TNCaB portal (Kendo UI) renders helper buttons whose titles contain
+        'Search' (e.g. 'How to use this search', 'Back to Searches'), which causes
+        Playwright strict-mode violations when using get_by_role with a loose name.
+
+        Strategy (tried in order):
+        1. CSS attribute selector on data-val-tooltip="Search" (most specific)
+        2. button[title="Search"] (title attribute exact match)
+        3. get_by_role with exact=True (accessibility-name exact match)
+        """
+        # Strategy 1: Kendo button with tooltip exactly "Search"
+        btn = page.locator('button[data-val-tooltip="Search"]')
+        count = await btn.count()
+        if count == 1:
+            await btn.click()
+            return
+
+        # Strategy 2: title attribute exact match
+        btn = page.locator('button[title="Search"]')
+        count = await btn.count()
+        if count == 1:
+            await btn.click()
+            return
+
+        # Strategy 3: role + exact name match (avoids partial substring hits)
+        await page.get_by_role("button", name="Search", exact=True).click()
+
     async def warmup(self) -> None:
         log.info("Starting warmup...")
         page = await self._ensure_browser()
@@ -92,7 +121,7 @@ class TNSOSClient:
             control_input = page.locator('input[data-val-property-name="Filenumber"]')
             await control_input.fill(cn_str)
 
-            await page.get_by_role("button", name="Search").click()
+            await self._click_search(page)
             await page.wait_for_timeout(random.randint(*WAIT_AFTER_SEARCH))
 
             if await page.locator("text=Cloudflare").first.is_visible():
