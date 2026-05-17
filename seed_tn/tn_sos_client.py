@@ -10,31 +10,22 @@ from .config import TNSeedConfig
 log = logging.getLogger(__name__)
 
 NAV_TIMEOUT = 30_000    # ms
-FORM_TIMEOUT = 45_000   # ms — SPA render can be slow
+FORM_TIMEOUT = 45_000   # ms
 WAIT_AFTER_SEARCH = (800, 1500)  # ms
 
-# Portal URLs
 PORTAL_SEARCHES_PATH = "/portal/public-searches"
 
-# Step 1: click to open the Business Entity Search form
+# Clicks this button to open the Business Entity Search form
 BIZ_SEARCH_BUTTON_SELECTOR = 'input[role="button"][aria-label="Business Entity Search"]'
 
-# Step 2: click the Control Number tab inside the form
-# The portal renders search-type tabs as buttons; try common label variants.
-CN_TAB_SELECTORS = [
-    'input[role="button"][aria-label="Control Number"]',
-    'button[aria-label="Control Number"]',
-    'a[aria-label="Control Number"]',
-    'text=Control Number',
-]
-
-# Step 3: the actual text input that accepts the CN value
+# Ordered list of selectors to find the Control Number input.
+# The form has two visible inputs: one for Name, one for Control Number.
+# We try the most specific selectors first and fall back to position-based.
 CN_INPUT_SELECTORS = [
-    'input[placeholder*="ontrol"]',      # "Control Number" placeholder
-    'input[aria-label*="ontrol"]',        # aria-label containing "ontrol"
-    'input[name*="ontrol"]',
-    'input[id*="ontrol"]',
-    'input[data-val-property-name]',      # Kendo generic fallback
+    'input[aria-label*="ontrol"]',
+    'input[placeholder*="ontrol"]',
+    'input[name*="ontrol"], input[id*="ontrol"]',
+    'input[data-val-property-name*="ile"]',   # Kendo: "Filenumber"
 ]
 
 
@@ -50,8 +41,7 @@ class TNSOSClient:
 
     @property
     def _portal_url(self) -> str:
-        base = self.cfg.target_url.rstrip("/")
-        return base + PORTAL_SEARCHES_PATH
+        return self.cfg.target_url.rstrip("/") + PORTAL_SEARCHES_PATH
 
     async def _ensure_browser(self) -> Page:
         if self._page is not None:
@@ -82,83 +72,86 @@ class TNSOSClient:
             log.warning("goto(%s) raised %s — continuing", url, exc)
 
     async def _find_cn_input(self, page: Page):
-        """Try each known selector until one returns a visible input."""
-        for sel in CN_INPUT_SELECTORS:
-            loc = page.locator(sel)
-            try:
-                await loc.first.wait_for(state="visible", timeout=3_000)
-                count = await loc.count()
-                if count == 1:
-                    log.debug("CN input matched by: %s", sel)
-                    return loc.first
-                elif count > 1:
-                    log.debug("CN input matched (%d) by: %s — using first", count, sel)
-                    return loc.first
-            except Exception:
-                continue
-        return None
+        """Return the first visible Control Number input, or None.
 
-    async def _goto_cn_form(self, page: Page) -> bool:
-        """Full SPA navigation to land on the Control Number search form.
-
-        Flow:
-          1. goto /portal/public-searches
-          2. click 'Business Entity Search' button
-          3. click 'Control Number' tab
-          4. wait for CN text input to be visible
-
-        Returns True if the CN input is ready, False on failure.
+        Tries specific selectors first, then falls back to inspecting all
+        visible text inputs and picking the second one (Name is first,
+        Control Number is second in the two-field form).
         """
-        # Step 1 — load the portal search hub
-        await self._goto(page, self._portal_url)
-        try:
-            await page.wait_for_selector(BIZ_SEARCH_BUTTON_SELECTOR, timeout=FORM_TIMEOUT)
-        except Exception as exc:
-            log.warning("Portal search hub never loaded: %s", exc)
-            return False
-
-        # Step 2 — click Business Entity Search to open the form
-        log.debug("Clicking Business Entity Search...")
-        await page.locator(BIZ_SEARCH_BUTTON_SELECTOR).click()
-        await page.wait_for_timeout(1500)  # let SPA render
-
-        # Step 3 — click the Control Number tab (try each selector)
-        clicked_tab = False
-        for sel in CN_TAB_SELECTORS:
-            loc = page.locator(sel)
+        for sel in CN_INPUT_SELECTORS:
+            loc = page.locator(sel).first
             try:
-                await loc.first.wait_for(state="visible", timeout=5_000)
-                await loc.first.click()
-                log.debug("Clicked CN tab via: %s", sel)
-                clicked_tab = True
-                await page.wait_for_timeout(1000)
-                break
+                await loc.wait_for(state="visible", timeout=2_000)
+                log.debug("CN input matched by: %s", sel)
+                return loc
             except Exception:
                 continue
 
-        if not clicked_tab:
-            log.warning("Could not find/click the Control Number tab; trying to proceed anyway")
+        # Position-based fallback: grab all visible text inputs, CN is index 1
+        try:
+            all_inputs = page.locator('input[type="text"]:visible, input:not([type]):visible')
+            count = await all_inputs.count()
+            log.debug("Position fallback: %d visible text inputs found", count)
+            if count >= 2:
+                log.debug("Using input at index 1 (second field) as CN input")
+                return all_inputs.nth(1)
+        except Exception as exc:
+            log.warning("Position fallback failed: %s", exc)
 
-        # Step 4 — wait for the CN text input
-        cn_input = await self._find_cn_input(page)
-        if cn_input is None:
-            # Last resort: dump all visible inputs for diagnostics
-            inputs = await page.locator("input:visible").all()
+        # Diagnostics dump
+        try:
+            all_inp = await page.locator("input").all()
             attrs = []
-            for inp in inputs:
+            for inp in all_inp:
                 attrs.append(
+                    f"type={await inp.get_attribute('type')} "
                     f"id={await inp.get_attribute('id')} "
                     f"name={await inp.get_attribute('name')} "
                     f"aria-label={await inp.get_attribute('aria-label')} "
-                    f"placeholder={await inp.get_attribute('placeholder')}"
+                    f"placeholder={await inp.get_attribute('placeholder')} "
+                    f"role={await inp.get_attribute('role')}"
                 )
-            log.warning("CN input not found. Visible inputs: %s", attrs)
+            log.warning("CN input not found. All inputs on page: %s", attrs)
+        except Exception:
+            pass
+
+        return None
+
+    async def _goto_cn_form(self, page: Page) -> bool:
+        """Navigate the SPA to the Business Entity Search form.
+
+        Flow:
+          1. goto /portal/public-searches
+          2. click 'Business Entity Search' to render the two-field form
+          3. wait for the Control Number input to be visible
+
+        Returns True if the CN input is ready, False on failure.
+        """
+        await self._goto(page, self._portal_url)
+
+        try:
+            await page.wait_for_selector(BIZ_SEARCH_BUTTON_SELECTOR, timeout=FORM_TIMEOUT)
+        except Exception as exc:
+            log.warning("Portal hub never loaded: %s", exc)
             return False
 
-        log.debug("CN form ready.")
+        log.debug("Clicking 'Business Entity Search'...")
+        await page.locator(BIZ_SEARCH_BUTTON_SELECTOR).click()
+
+        # Wait for the form to render (SPA — no page reload)
+        await page.wait_for_timeout(1500)
+
+        cn_input = await self._find_cn_input(page)
+        if cn_input is None:
+            log.warning("CN input not found after opening form")
+            return False
+
+        # Brief settle for any remaining Kendo animation
+        await page.wait_for_timeout(300)
         return True
 
     async def _submit_search(self, page: Page, control_input) -> None:
+        """Submit by pressing Enter on the CN input and waiting for results."""
         await control_input.press("Enter")
         try:
             await page.wait_for_selector(
