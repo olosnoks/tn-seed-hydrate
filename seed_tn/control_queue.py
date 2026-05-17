@@ -3,6 +3,7 @@ from .db import get_conn
 
 
 def get_last_scanned(cfg: TNSeedConfig) -> int:
+    """Return the highest CN already scanned (found or not_found), or cn_start - 1."""
     with get_conn(cfg) as conn, conn.cursor() as cur:
         cur.execute(
             """
@@ -29,12 +30,3 @@ def record_scan(conn, control_number: int, status: str):
             (control_number, status),
         )
     conn.commit()
-
-
-def next_chunk(cfg: TNSeedConfig) -> range:
-    last = get_last_scanned(cfg)
-    start = max(last + 1, cfg.cn_start)
-    end = min(start + cfg.cn_chunk_size - 1, cfg.cn_end)
-    if start > cfg.cn_end:
-        return range(0, 0)
-    return range(start, end + 1)
