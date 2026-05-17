@@ -72,9 +72,9 @@ class TNSOSClient:
             locale="en-US",
             timezone_id="America/Chicago",
         )
+        # playwright-stealth 2.x: apply stealth at the context level
+        await _stealth.apply_stealth_async(self._context)
         self._page = await self._context.new_page()
-        # playwright-stealth 2.x: Stealth().use_async(page) patches the page
-        await _stealth.use_async(self._page)
         log.info("Browser ready (stealth mode active).")
         return self._page
 
