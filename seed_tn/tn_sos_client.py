@@ -11,7 +11,7 @@ from .config import TNSeedConfig
 log = logging.getLogger(__name__)
 
 NAV_TIMEOUT = 30_000  # ms — hard cap per page.goto
-WAIT_AFTER_SEARCH = (800, 1500)  # jitter range ms
+WAIT_AFTER_SEARCH = (300, 600)  # ms — tightened from (800, 1500)
 
 # The hub landing page just shows a menu of search types.
 # The actual control-number form lives one level deeper.
@@ -69,16 +69,9 @@ class TNSOSClient:
         Prefers pressing Enter on the input (works regardless of how the portal
         renders its submit element) with a button-click fallback.
         """
-        # Primary: Enter key — triggers form submission without needing to locate
-        # a submit button by accessible name (avoids strict-mode violations).
         await control_input.press("Enter")
-
-        # Give the page a moment to react; if it didn't navigate/update, try
-        # clicking the first button whose onclick/title looks like a submit.
         await page.wait_for_timeout(400)
 
-        # Fallback: look for a button with title or tooltip exactly "Search"
-        # (not partial — avoids matching 'How to use this search' etc.)
         for selector in [
             'button[data-val-tooltip="Search"]',
             'button[title="Search"]',
@@ -98,7 +91,6 @@ class TNSOSClient:
             await self._goto(page, self.cfg.warmup_url)
             await page.wait_for_timeout(random.randint(1000, 2000))
 
-        # Warm up on the CN form URL directly, not the hub landing page.
         await self._goto(page, self._cn_form_url)
         await page.mouse.move(200, 200)
         await page.mouse.move(400, 400)
@@ -119,7 +111,6 @@ class TNSOSClient:
         log.info("Fetching CN %s", cn_str)
 
         try:
-            # Always navigate to the CN form, not the hub landing page.
             await self._goto(page, self._cn_form_url)
 
             title = await page.title()
