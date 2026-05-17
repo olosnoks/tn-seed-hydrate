@@ -10,8 +10,9 @@ from .config import TNSeedConfig
 
 log = logging.getLogger(__name__)
 
-NAV_TIMEOUT = 30_000
+NAV_TIMEOUT = 45_000
 FORM_TIMEOUT = 45_000
+SPA_HYDRATION_WAIT = 4_000   # ms to wait for Kendo/Angular SPA to finish rendering
 WAIT_AFTER_SEARCH = (800, 1500)
 
 PORTAL_SEARCHES_PATH = "/portal/public-searches"
@@ -24,6 +25,10 @@ BIZ_SEARCH_SELECTORS = [
     'text="Business Entity Search"',
     '[title="Business Entity Search"]',
     '[data-val-tooltip="Business Entity Search"]',
+    # Broader fallbacks — catch partial text matches
+    '[aria-label*="Business Entity"]',
+    '[title*="Business Entity"]',
+    'text="Business Entity"',
 ]
 
 # Ordered selectors for the Control Number text input.
@@ -78,17 +83,57 @@ class TNSOSClient:
         log.info("Browser ready (stealth mode active).")
         return self._page
 
-    async def _goto(self, page: Page, url: str) -> None:
+    async def _goto(self, page: Page, url: str) -> bool:
+        """Navigate to url. Returns True if page has body content after load."""
         log.debug("Navigating to %s", url)
         try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
+            # Use networkidle so the SPA fully hydrates before we inspect the DOM.
+            # Falls back gracefully — if networkidle times out we still continue.
+            await page.goto(url, wait_until="networkidle", timeout=NAV_TIMEOUT)
         except Exception as exc:
-            log.warning("goto(%s) raised %s — continuing", url, exc)
+            log.warning("goto(%s) raised %s — waiting for SPA hydration anyway", url, exc)
+
+        # Give Kendo/Angular extra time to finish rendering widgets
+        await page.wait_for_timeout(SPA_HYDRATION_WAIT)
+
+        # Quick sanity check: is there any meaningful content?
+        body_text = await page.evaluate("() => document.body?.innerText?.trim() || ''")
+        if not body_text:
+            log.warning("Page body is empty after navigation to %s — dumping state", url)
+            await self._dump_page_state(page, label="empty-body")
+            return False
+        return True
+
+    async def _dump_page_state(self, page: Page, label: str = "diagnostic") -> None:
+        """Save a screenshot and log page HTML snippet for debugging blank/error pages."""
+        try:
+            screenshot_path = f"/tmp/tn_sos_{label}.png"
+            await page.screenshot(path=screenshot_path, full_page=False)
+            log.warning("Screenshot saved to %s", screenshot_path)
+        except Exception as exc:
+            log.warning("Screenshot failed: %s", exc)
+
+        try:
+            html_snippet = await page.evaluate(
+                "() => document.documentElement.outerHTML.slice(0, 3000)"
+            )
+            log.warning("=== PAGE HTML SNIPPET (%s) ===\n%s", label, html_snippet)
+        except Exception as exc:
+            log.warning("HTML dump failed: %s", exc)
+
+        try:
+            title = await page.title()
+            url = page.url
+            log.warning("Page title=%r url=%s", title, url)
+        except Exception:
+            pass
 
     async def _dump_hub_elements(self, page: Page) -> None:
         """Log all interactive elements on the hub page for selector diagnostics."""
         try:
-            buttons = await page.locator("button, input[type='button'], input[type='submit'], [role='button']").all()
+            buttons = await page.locator(
+                "button, input[type='button'], input[type='submit'], [role='button']"
+            ).all()
             log.warning("=== HUB DIAGNOSTIC: %d button-like elements ===", len(buttons))
             for el in buttons:
                 log.warning(
@@ -99,8 +144,12 @@ class TNSOSClient:
                     await el.get_attribute("title"),
                     (await el.inner_text())[:60].strip(),
                 )
-            biz = await page.locator("[aria-label*='Business'], [title*='Business'], [data-val-tooltip*='Business']").all()
-            log.warning("=== HUB DIAGNOSTIC: %d 'Business' attribute elements ===", len(biz))
+            biz = await page.locator(
+                "[aria-label*='Business'], [title*='Business'], [data-val-tooltip*='Business']"
+            ).all()
+            log.warning(
+                "=== HUB DIAGNOSTIC: %d 'Business' attribute elements ===", len(biz)
+            )
             for el in biz:
                 log.warning(
                     "  TAG=%s aria-label=%s title=%s tooltip=%s text=%s",
@@ -112,6 +161,9 @@ class TNSOSClient:
                 )
         except Exception as exc:
             log.warning("Hub diagnostic dump failed: %s", exc)
+
+        # Always save a screenshot + HTML snippet when the hub fails
+        await self._dump_page_state(page, label="hub-fail")
 
     async def _click_biz_search(self, page: Page) -> bool:
         """Find and click the Business Entity Search entry point."""
@@ -165,8 +217,10 @@ class TNSOSClient:
 
     async def _goto_cn_form(self, page: Page) -> bool:
         """Navigate the SPA to the Business Entity Search form."""
-        await self._goto(page, self._portal_url)
-        await page.wait_for_timeout(2000)
+        page_ok = await self._goto(page, self._portal_url)
+        if not page_ok:
+            log.warning("Portal page rendered blank — cannot navigate to CN form")
+            return False
 
         clicked = await self._click_biz_search(page)
         if not clicked:
@@ -175,6 +229,7 @@ class TNSOSClient:
         cn_input = await self._find_cn_input(page)
         if cn_input is None:
             log.warning("CN input not found after opening Business Entity Search form")
+            await self._dump_page_state(page, label="cn-form-fail")
             return False
 
         await page.wait_for_timeout(300)
@@ -239,6 +294,7 @@ class TNSOSClient:
             row = page.locator("table tbody tr").first
             if not await row.is_visible():
                 log.warning("CN %s: unexpected page shape", cn_str)
+                await self._dump_page_state(page, label=f"cn-{cn_str}-unexpected")
                 return "error", None
 
             cells = row.locator("td")
