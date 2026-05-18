@@ -8,13 +8,9 @@ from playwright_stealth import Stealth
 
 from .config import TNSeedConfig
 
-# Force DEBUG so we can see every XHR during diagnosis
-logging.basicConfig(level=logging.DEBUG)
 log = logging.getLogger(__name__)
-log.setLevel(logging.DEBUG)
 
 NAV_TIMEOUT = 45_000
-FORM_TIMEOUT = 30_000
 SPA_BOOTSTRAP_WAIT = 4_000
 XHR_WAIT_MS = 12_000
 
@@ -24,6 +20,12 @@ _stealth = Stealth()
 
 
 class TNSOSClient:
+    """Client for Tennessee SOS Business Entity Search (control-number mode).
+
+    The API endpoint ExecuteSearchProc2 returns a JSON *list* of result objects,
+    not a dict with Data/Total keys. Each item in the list is a business record.
+    """
+
     def __init__(self, cfg: TNSeedConfig):
         self.cfg = cfg
         self._playwright = None
@@ -96,8 +98,8 @@ class TNSOSClient:
             log.debug("JS modal dismiss failed: %s", exc)
 
         try:
-            window = page.locator(".k-window").first
-            if not await window.is_visible():
+            window_loc = page.locator(".k-window").first
+            if not await window_loc.is_visible():
                 return
             for sel in [".k-window .k-window-titlebar .k-button", ".k-window .k-window-action"]:
                 try:
@@ -105,7 +107,7 @@ class TNSOSClient:
                     if await btn.is_visible():
                         await btn.click(timeout=2_000)
                         await page.wait_for_timeout(300)
-                        if not await window.is_visible():
+                        if not await window_loc.is_visible():
                             return
                 except Exception:
                     continue
@@ -123,7 +125,6 @@ class TNSOSClient:
                 log.warning("Form inputs gone — re-navigating")
                 self._form_loaded = False
 
-        log.debug("Navigating to %s", BSEARCH_URL)
         try:
             await page.goto(BSEARCH_URL, wait_until="networkidle", timeout=NAV_TIMEOUT)
         except Exception as exc:
@@ -135,7 +136,6 @@ class TNSOSClient:
         try:
             await page.locator("input").nth(1).wait_for(state="visible", timeout=5_000)
             self._form_loaded = True
-            log.debug("Search form ready")
             return True
         except Exception:
             log.warning("Search form inputs not visible after load")
@@ -166,8 +166,6 @@ class TNSOSClient:
             await cn_input.click(click_count=3)
             await cn_input.type(cn_str, delay=50)
 
-        log.debug("CN input confirmed: %r", await cn_input.input_value())
-
         triggered = await page.evaluate("""
             () => {
                 const btn = document.querySelector('[id^="Search_"]');
@@ -186,37 +184,37 @@ class TNSOSClient:
                 return 'click';
             }
         """)
-        log.info("Search triggered via: %s", triggered)
+        log.debug("Search triggered via: %s", triggered)
 
     async def _capture_search_response(self, page: Page, cn_str: str) -> Optional[dict]:
         captured: list[dict] = []
-        all_responses: list[str] = []
 
         async def on_response(response):
             url = response.url
             ct = response.headers.get("content-type", "")
-            status = response.status
-            # Log EVERY response so we can see what fires
-            log.info("RESP %d [%s] %s", status, ct, url)
-            all_responses.append(url)
-
-            if status != 200:
+            if response.status != 200:
                 return
+            # Only try to parse JSON responses
             skip_types = ("text/html", "text/css", "image/", "font/", "application/javascript")
             if any(s in ct for s in skip_types):
                 return
-
             try:
                 payload = await response.json()
-                if isinstance(payload, dict) and ("Data" in payload or "Total" in payload):
-                    log.info("*** Captured Data/Total JSON from %s", url)
-                    captured.append(payload)
-                else:
-                    log.info("JSON (no Data/Total) keys=%s url=%s",
-                             list(payload.keys()) if isinstance(payload, dict) else type(payload).__name__,
-                             url)
-            except Exception as exc:
-                log.debug("response.json() failed for %s: %s", url, exc)
+            except Exception:
+                return
+
+            # API returns a list of records directly
+            if isinstance(payload, list):
+                log.info("Captured list response (%d items) from %s", len(payload), url)
+                captured.append({"Data": payload, "Total": len(payload)})
+            elif isinstance(payload, dict) and ("Data" in payload or "Total" in payload):
+                log.info("Captured dict response from %s", url)
+                captured.append(payload)
+            else:
+                log.debug("JSON response ignored (type=%s, keys=%s) from %s",
+                          type(payload).__name__,
+                          list(payload.keys()) if isinstance(payload, dict) else "-",
+                          url)
 
         # Attach BEFORE submitting — eliminates race condition
         page.on("response", on_response)
@@ -229,14 +227,7 @@ class TNSOSClient:
             page.remove_listener("response", on_response)
 
         if not captured:
-            log.warning("CN %s: no Data/Total JSON captured within %dms. All URLs seen: %s",
-                        cn_str, XHR_WAIT_MS, all_responses)
-            # Dump page body HTML to help diagnose DOM state
-            try:
-                body_html = await page.inner_html("body")
-                log.info("PAGE BODY (first 3000 chars):\n%s", body_html[:3000])
-            except Exception as exc:
-                log.debug("Could not dump page body: %s", exc)
+            log.warning("CN %s: no JSON result captured within %dms", cn_str, XHR_WAIT_MS)
             return None
 
         return captured[0]
@@ -271,11 +262,15 @@ class TNSOSClient:
                 return "error", None
 
             total = payload.get("Total", 0)
-            if total == 0 or not payload.get("Data"):
-                log.debug("CN %s not found (Total=0)", cn_str)
+            data = payload.get("Data") or []
+
+            if total == 0 or not data:
+                log.info("CN %s: not found (empty result)", cn_str)
                 return "not_found", None
 
-            rec = payload["Data"][0]
+            rec = data[0]
+            log.debug("CN %s raw record: %s", cn_str, rec)
+
             raw_date = rec.get("RegistrationDate") or ""
             reg_date = raw_date[:10] if raw_date else None
 
