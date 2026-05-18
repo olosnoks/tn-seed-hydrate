@@ -13,23 +13,23 @@ log = logging.getLogger(__name__)
 NAV_TIMEOUT = 45_000
 FORM_TIMEOUT = 30_000
 SPA_BOOTSTRAP_WAIT = 4_000
-XHR_CAPTURE_TIMEOUT = 25_000  # ms to collect all XHR responses after submit
+XHR_WAIT_MS = 8_000   # ms to wait for JSON response after submit
 
-# Direct URL — the CN search form is accessible without any hub navigation.
 BSEARCH_URL = "https://tncab.tnsos.gov/portal/business-entity-search"
 
-# Stealth instance — reuse across calls
 _stealth = Stealth()
 
 
-def _is_json_xhr(response) -> bool:
-    """Return True for XHR/fetch responses that look like JSON API calls."""
-    ct = response.headers.get("content-type", "")
-    return "json" in ct or response.url.endswith((".json",))
-
-
 class TNSOSClient:
-    """Client for Tennessee SOS Business Entity Search (control-number mode)."""
+    """Client for Tennessee SOS Business Entity Search (control-number mode).
+
+    Flow per CN:
+      1. Dismiss any open Kendo help/modal window
+      2. Fill input[1] (Control No.) with the zero-padded CN
+      3. Click the real Search button  (id starts with 'Search_')
+      4. Collect the JSON XHR response via a page 'response' listener
+      5. Parse Data[0] from the confirmed payload shape
+    """
 
     def __init__(self, cfg: TNSeedConfig):
         self.cfg = cfg
@@ -38,7 +38,10 @@ class TNSOSClient:
         self._context = None
         self._page: Optional[Page] = None
         self._form_loaded: bool = False
-        self._api_url_fragment: Optional[str] = None  # learned at runtime
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
 
     async def close(self) -> None:
         for attr in ("_page", "_context", "_browser", "_playwright"):
@@ -81,7 +84,57 @@ class TNSOSClient:
         log.info("Browser ready (stealth mode active).")
         return self._page
 
+    # ------------------------------------------------------------------
+    # Modal handling
+    # ------------------------------------------------------------------
+
+    async def _dismiss_any_modal(self, page: Page) -> None:
+        """Close any open Kendo window (help popup, error dialog, etc.)."""
+        try:
+            window = page.locator(".k-window").first
+            if not await window.is_visible():
+                return
+            log.info("Modal detected — dismissing before search")
+            # Try close button inside the window titlebar first
+            for sel in [
+                ".k-window .k-window-titlebar .k-button",
+                ".k-window .k-window-action",
+                ".k-window button:has-text('Close')",
+                ".k-window button:has-text('OK')",
+            ]:
+                try:
+                    btn = page.locator(sel).first
+                    if await btn.is_visible():
+                        await btn.click(timeout=3_000)
+                        await page.wait_for_timeout(400)
+                        if not await window.is_visible():
+                            log.info("Modal dismissed via %s", sel)
+                            return
+                except Exception:
+                    continue
+            # Fallback: Escape key
+            await page.keyboard.press("Escape")
+            await page.wait_for_timeout(400)
+            if not await window.is_visible():
+                log.info("Modal dismissed via Escape")
+                return
+            # Last resort: force-click the overlay
+            try:
+                overlay = page.locator(".k-overlay").first
+                if await overlay.is_visible():
+                    await overlay.click(force=True, timeout=2_000)
+                    await page.wait_for_timeout(400)
+            except Exception:
+                pass
+        except Exception as exc:
+            log.debug("_dismiss_any_modal: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Form helpers
+    # ------------------------------------------------------------------
+
     async def _load_search_form(self, page: Page) -> bool:
+        """Navigate to the search page once; re-navigate only if the form disappears."""
         if self._form_loaded:
             try:
                 await page.locator("input").nth(1).wait_for(state="visible", timeout=2_000)
@@ -98,6 +151,9 @@ class TNSOSClient:
 
         await page.wait_for_timeout(SPA_BOOTSTRAP_WAIT)
 
+        # Dismiss any help modal that auto-opens on first visit
+        await self._dismiss_any_modal(page)
+
         try:
             await page.locator("input").nth(1).wait_for(state="visible", timeout=5_000)
             self._form_loaded = True
@@ -108,14 +164,19 @@ class TNSOSClient:
             return False
 
     async def _fill_and_submit(self, page: Page, cn_str: str) -> None:
+        """Dismiss any modal, fill Control No. input, click the real Search button."""
+        await self._dismiss_any_modal(page)
+
+        # Clear button (best-effort)
         try:
-            clear = page.locator('button:has-text("Clear"), input[value="Clear"]').first
+            clear = page.locator('[id^="Clear_"]').first
             if await clear.is_visible():
-                await clear.click()
-                await page.wait_for_timeout(500)
+                await clear.click(timeout=3_000)
+                await page.wait_for_timeout(400)
         except Exception:
             pass
 
+        # input[1] = Control No. field (input[0] = Business Name)
         cn_input = page.locator("input").nth(1)
         await cn_input.wait_for(state="visible", timeout=5_000)
         await cn_input.fill("")
@@ -127,59 +188,53 @@ class TNSOSClient:
             await cn_input.click(click_count=3)
             await cn_input.type(cn_str, delay=50)
 
-        log.debug("CN input value confirmed: %r", await cn_input.input_value())
+        log.debug("CN input confirmed: %r", await cn_input.input_value())
 
-        search_btn = page.locator('button:has-text("Search")').first
+        # The real Search button has id starting with 'Search_'
+        search_btn = page.locator('[id^="Search_"]').first
         await search_btn.wait_for(state="visible", timeout=5_000)
         await search_btn.click()
+        log.debug("Search button clicked")
+
+    # ------------------------------------------------------------------
+    # XHR capture
+    # ------------------------------------------------------------------
 
     async def _capture_search_response(self, page: Page, cn_str: str) -> Optional[dict]:
-        """
-        Collect all XHR responses for XHR_CAPTURE_TIMEOUT ms after submit.
-        Log every URL so we can identify the real API endpoint.
-        Return the first payload that has a 'Data' or 'Total' key, or None.
-        """
+        """Attach response listener, submit, wait XHR_WAIT_MS, return first Data/Total payload."""
         captured: list[dict] = []
-        seen_urls: list[str] = []
 
         async def on_response(response):
-            url = response.url
-            status = response.status
             ct = response.headers.get("content-type", "")
-            # Log every non-asset response
-            if not any(ext in url for ext in (".js", ".css", ".png", ".ico", ".woff")):
-                log.warning("XHR: status=%s ct=%r url=%s", status, ct[:40], url)
             if "json" not in ct:
                 return
             try:
                 payload = await response.json()
-                seen_urls.append(url)
-                log.warning("JSON response from %s — keys: %s", url, list(payload.keys()) if isinstance(payload, dict) else type(payload))
                 if isinstance(payload, dict) and ("Data" in payload or "Total" in payload):
+                    log.debug("Captured API response from %s", response.url)
                     captured.append(payload)
-                    # Learn the fragment for future calls
-                    if self._api_url_fragment is None:
-                        # Extract last path segment as the fragment
-                        fragment = url.rstrip("/").split("/")[-1].split("?")[0]
-                        if fragment:
-                            self._api_url_fragment = fragment
-                            log.info("Learned API URL fragment: %r", fragment)
-            except Exception as exc:
-                log.debug("Could not parse JSON from %s: %s", url, exc)
+            except Exception:
+                pass
 
         page.on("response", on_response)
         try:
             await self._fill_and_submit(page, cn_str)
-            # Wait for responses to arrive
-            await page.wait_for_timeout(XHR_CAPTURE_TIMEOUT)
+            # Poll until we have a result or timeout
+            deadline = asyncio.get_event_loop().time() + XHR_WAIT_MS / 1000
+            while not captured and asyncio.get_event_loop().time() < deadline:
+                await page.wait_for_timeout(200)
         finally:
             page.remove_listener("response", on_response)
 
         if not captured:
-            log.warning("CN %s: no JSON response with Data/Total keys captured. All JSON URLs: %s", cn_str, seen_urls)
+            log.warning("CN %s: no Data/Total JSON response captured within %dms", cn_str, XHR_WAIT_MS)
             return None
 
         return captured[0]
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
 
     async def warmup(self) -> None:
         log.info("Starting warmup...")
@@ -198,11 +253,11 @@ class TNSOSClient:
         try:
             form_ready = await self._load_search_form(page)
             if not form_ready:
-                log.warning("CN %s: form never loaded, skipping", cn_str)
+                log.warning("CN %s: form never loaded", cn_str)
                 return "error", None
 
             if await page.locator("text=Cloudflare").first.is_visible():
-                log.warning("Cloudflare block detected for CN %s", cn_str)
+                log.warning("Cloudflare block for CN %s", cn_str)
                 return "blocked", None
 
             payload = await self._capture_search_response(page, cn_str)
@@ -210,15 +265,12 @@ class TNSOSClient:
             if payload is None:
                 return "error", None
 
-            log.debug("CN %s payload: %s", cn_str, str(payload)[:300])
-
             total = payload.get("Total", 0)
             if total == 0 or not payload.get("Data"):
                 log.debug("CN %s not found (Total=0)", cn_str)
                 return "not_found", None
 
             rec = payload["Data"][0]
-
             raw_date = rec.get("RegistrationDate") or ""
             reg_date = raw_date[:10] if raw_date else None
 
