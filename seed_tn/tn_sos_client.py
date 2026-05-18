@@ -8,7 +8,10 @@ from playwright_stealth import Stealth
 
 from .config import TNSeedConfig
 
+# Force DEBUG so we can see every XHR during diagnosis
+logging.basicConfig(level=logging.DEBUG)
 log = logging.getLogger(__name__)
+log.setLevel(logging.DEBUG)
 
 NAV_TIMEOUT = 45_000
 FORM_TIMEOUT = 30_000
@@ -21,17 +24,6 @@ _stealth = Stealth()
 
 
 class TNSOSClient:
-    """Client for Tennessee SOS Business Entity Search (control-number mode).
-
-    Flow per CN:
-      1. Attach XHR response listener FIRST (before any interaction)
-      2. Dismiss any open Kendo help/modal window via JS
-      3. Fill input[1] (Control No.) with the zero-padded CN
-      4. Invoke the Search button's onclick handler directly via JS
-      5. Wait up to XHR_WAIT_MS for a JSON response with Data/Total keys
-      6. Parse Data[0] from the captured payload
-    """
-
     def __init__(self, cfg: TNSeedConfig):
         self.cfg = cfg
         self._playwright = None
@@ -39,10 +31,6 @@ class TNSOSClient:
         self._context = None
         self._page: Optional[Page] = None
         self._form_loaded: bool = False
-
-    # ------------------------------------------------------------------
-    # Lifecycle
-    # ------------------------------------------------------------------
 
     async def close(self) -> None:
         for attr in ("_page", "_context", "_browser", "_playwright"):
@@ -85,12 +73,7 @@ class TNSOSClient:
         log.info("Browser ready (stealth mode active).")
         return self._page
 
-    # ------------------------------------------------------------------
-    # Modal handling
-    # ------------------------------------------------------------------
-
     async def _dismiss_any_modal(self, page: Page) -> None:
-        """Force-close any open Kendo window via JS, then fall back to UI clicks."""
         try:
             closed = await page.evaluate("""
                 () => {
@@ -116,7 +99,6 @@ class TNSOSClient:
             window = page.locator(".k-window").first
             if not await window.is_visible():
                 return
-            log.info("Modal still visible — trying UI dismiss")
             for sel in [".k-window .k-window-titlebar .k-button", ".k-window .k-window-action"]:
                 try:
                     btn = page.locator(sel).first
@@ -131,10 +113,6 @@ class TNSOSClient:
             await page.wait_for_timeout(300)
         except Exception as exc:
             log.debug("UI modal dismiss failed: %s", exc)
-
-    # ------------------------------------------------------------------
-    # Form helpers
-    # ------------------------------------------------------------------
 
     async def _load_search_form(self, page: Page) -> bool:
         if self._form_loaded:
@@ -164,10 +142,8 @@ class TNSOSClient:
             return False
 
     async def _fill_and_submit(self, page: Page, cn_str: str) -> None:
-        """Fill Control No. input and trigger search via JS onclick (skips visibility)."""
         await self._dismiss_any_modal(page)
 
-        # Best-effort clear via Clear_ button
         try:
             await page.evaluate("""
                 () => {
@@ -179,7 +155,6 @@ class TNSOSClient:
         except Exception:
             pass
 
-        # Fill Control No. (second input on the page)
         cn_input = page.locator("input").nth(1)
         await cn_input.wait_for(state="visible", timeout=5_000)
         await cn_input.fill("")
@@ -193,7 +168,6 @@ class TNSOSClient:
 
         log.debug("CN input confirmed: %r", await cn_input.input_value())
 
-        # Invoke the Search button's onclick directly — bypasses visibility/overlay
         triggered = await page.evaluate("""
             () => {
                 const btn = document.querySelector('[id^="Search_"]');
@@ -212,25 +186,20 @@ class TNSOSClient:
                 return 'click';
             }
         """)
-        log.debug("Search triggered via: %s", triggered)
-
-    # ------------------------------------------------------------------
-    # XHR capture
-    # ------------------------------------------------------------------
+        log.info("Search triggered via: %s", triggered)
 
     async def _capture_search_response(self, page: Page, cn_str: str) -> Optional[dict]:
         captured: list[dict] = []
+        all_responses: list[str] = []
 
         async def on_response(response):
             url = response.url
             ct = response.headers.get("content-type", "")
             status = response.status
+            # Log EVERY response so we can see what fires
+            log.info("RESP %d [%s] %s", status, ct, url)
+            all_responses.append(url)
 
-            # Log every non-asset response for diagnostics
-            if not any(url.endswith(ext) for ext in (".js", ".css", ".png", ".woff2", ".ico")):
-                log.debug("XHR: status=%d ct=%r url=%s", status, ct, url)
-
-            # Try to parse JSON from any non-binary, non-html response
             if status != 200:
                 return
             skip_types = ("text/html", "text/css", "image/", "font/", "application/javascript")
@@ -240,15 +209,16 @@ class TNSOSClient:
             try:
                 payload = await response.json()
                 if isinstance(payload, dict) and ("Data" in payload or "Total" in payload):
-                    log.info("Captured Data/Total JSON from %s", url)
+                    log.info("*** Captured Data/Total JSON from %s", url)
                     captured.append(payload)
                 else:
-                    log.debug("JSON response (no Data/Total): %s — keys: %s", url,
-                               list(payload.keys()) if isinstance(payload, dict) else type(payload).__name__)
-            except Exception:
-                pass
+                    log.info("JSON (no Data/Total) keys=%s url=%s",
+                             list(payload.keys()) if isinstance(payload, dict) else type(payload).__name__,
+                             url)
+            except Exception as exc:
+                log.debug("response.json() failed for %s: %s", url, exc)
 
-        # Attach BEFORE submitting to avoid race condition
+        # Attach BEFORE submitting — eliminates race condition
         page.on("response", on_response)
         try:
             await self._fill_and_submit(page, cn_str)
@@ -259,14 +229,17 @@ class TNSOSClient:
             page.remove_listener("response", on_response)
 
         if not captured:
-            log.warning("CN %s: no Data/Total JSON captured within %dms", cn_str, XHR_WAIT_MS)
+            log.warning("CN %s: no Data/Total JSON captured within %dms. All URLs seen: %s",
+                        cn_str, XHR_WAIT_MS, all_responses)
+            # Dump page body HTML to help diagnose DOM state
+            try:
+                body_html = await page.inner_html("body")
+                log.info("PAGE BODY (first 3000 chars):\n%s", body_html[:3000])
+            except Exception as exc:
+                log.debug("Could not dump page body: %s", exc)
             return None
 
         return captured[0]
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
 
     async def warmup(self) -> None:
         log.info("Starting warmup...")
