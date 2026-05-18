@@ -13,7 +13,7 @@ log = logging.getLogger(__name__)
 NAV_TIMEOUT = 45_000
 FORM_TIMEOUT = 30_000
 SPA_BOOTSTRAP_WAIT = 4_000
-XHR_WAIT_MS = 8_000
+XHR_WAIT_MS = 12_000
 
 BSEARCH_URL = "https://tncab.tnsos.gov/portal/business-entity-search"
 
@@ -24,12 +24,12 @@ class TNSOSClient:
     """Client for Tennessee SOS Business Entity Search (control-number mode).
 
     Flow per CN:
-      1. Dismiss any open Kendo help/modal window (force-close via JS if needed)
-      2. Fill input[1] (Control No.) with the zero-padded CN
-      3. Invoke the Search button's onclick handler directly via JS
-         (button may be hidden under a modal overlay, so we skip visibility check)
-      4. Collect the JSON XHR response via a page 'response' listener
-      5. Parse Data[0] from the confirmed payload shape
+      1. Attach XHR response listener FIRST (before any interaction)
+      2. Dismiss any open Kendo help/modal window via JS
+      3. Fill input[1] (Control No.) with the zero-padded CN
+      4. Invoke the Search button's onclick handler directly via JS
+      5. Wait up to XHR_WAIT_MS for a JSON response with Data/Total keys
+      6. Parse Data[0] from the captured payload
     """
 
     def __init__(self, cfg: TNSeedConfig):
@@ -92,12 +92,10 @@ class TNSOSClient:
     async def _dismiss_any_modal(self, page: Page) -> None:
         """Force-close any open Kendo window via JS, then fall back to UI clicks."""
         try:
-            # Fast path: destroy all open Kendo windows via JS
             closed = await page.evaluate("""
                 () => {
                     let count = 0;
-                    const wins = document.querySelectorAll('.k-window');
-                    wins.forEach(w => {
+                    document.querySelectorAll('.k-window').forEach(w => {
                         const widget = window.kendo && kendo.widgetInstance(w);
                         if (widget && widget.close) { widget.close(); count++; }
                         else { w.remove(); count++; }
@@ -114,16 +112,12 @@ class TNSOSClient:
         except Exception as exc:
             log.debug("JS modal dismiss failed: %s", exc)
 
-        # UI fallback
         try:
             window = page.locator(".k-window").first
             if not await window.is_visible():
                 return
             log.info("Modal still visible — trying UI dismiss")
-            for sel in [
-                ".k-window .k-window-titlebar .k-button",
-                ".k-window .k-window-action",
-            ]:
+            for sel in [".k-window .k-window-titlebar .k-button", ".k-window .k-window-action"]:
                 try:
                     btn = page.locator(sel).first
                     if await btn.is_visible():
@@ -173,7 +167,7 @@ class TNSOSClient:
         """Fill Control No. input and trigger search via JS onclick (skips visibility)."""
         await self._dismiss_any_modal(page)
 
-        # Best-effort clear
+        # Best-effort clear via Clear_ button
         try:
             await page.evaluate("""
                 () => {
@@ -208,7 +202,6 @@ class TNSOSClient:
                     btn.onclick();
                     return 'onclick';
                 }
-                // Extract function name from onclick attribute and call via window[]
                 const attr = btn.getAttribute('onclick') || '';
                 const match = attr.match(/window\\["([^"]+)"\\]/);
                 if (match && typeof window[match[1]] === 'function') {
@@ -229,17 +222,33 @@ class TNSOSClient:
         captured: list[dict] = []
 
         async def on_response(response):
+            url = response.url
             ct = response.headers.get("content-type", "")
-            if "json" not in ct:
+            status = response.status
+
+            # Log every non-asset response for diagnostics
+            if not any(url.endswith(ext) for ext in (".js", ".css", ".png", ".woff2", ".ico")):
+                log.debug("XHR: status=%d ct=%r url=%s", status, ct, url)
+
+            # Try to parse JSON from any non-binary, non-html response
+            if status != 200:
                 return
+            skip_types = ("text/html", "text/css", "image/", "font/", "application/javascript")
+            if any(s in ct for s in skip_types):
+                return
+
             try:
                 payload = await response.json()
                 if isinstance(payload, dict) and ("Data" in payload or "Total" in payload):
-                    log.debug("Captured API response from %s", response.url)
+                    log.info("Captured Data/Total JSON from %s", url)
                     captured.append(payload)
+                else:
+                    log.debug("JSON response (no Data/Total): %s — keys: %s", url,
+                               list(payload.keys()) if isinstance(payload, dict) else type(payload).__name__)
             except Exception:
                 pass
 
+        # Attach BEFORE submitting to avoid race condition
         page.on("response", on_response)
         try:
             await self._fill_and_submit(page, cn_str)
