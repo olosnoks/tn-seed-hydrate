@@ -13,40 +13,23 @@ log = logging.getLogger(__name__)
 NAV_TIMEOUT = 45_000
 FORM_TIMEOUT = 30_000
 SPA_BOOTSTRAP_WAIT = 4_000
-XHR_TIMEOUT = 20_000   # max ms to wait for the search API response
+XHR_CAPTURE_TIMEOUT = 25_000  # ms to collect all XHR responses after submit
 
 # Direct URL — the CN search form is accessible without any hub navigation.
 BSEARCH_URL = "https://tncab.tnsos.gov/portal/business-entity-search"
-
-# Substring that appears in the search API URL (used to match the response).
-API_URL_FRAGMENT = "GetBusinessEntities"
 
 # Stealth instance — reuse across calls
 _stealth = Stealth()
 
 
+def _is_json_xhr(response) -> bool:
+    """Return True for XHR/fetch responses that look like JSON API calls."""
+    ct = response.headers.get("content-type", "")
+    return "json" in ct or response.url.endswith((".json",))
+
+
 class TNSOSClient:
-    """Client for Tennessee SOS Business Entity Search (control-number mode).
-
-    Strategy: fill the Control No. input, click Search, then intercept the
-    XHR response via page.expect_response().  All data comes from the JSON
-    payload — no DOM row parsing needed.
-
-    Confirmed response shape:
-        {
-            "Data": [{
-                "FileNumber": "000329967",
-                "DisplayName": "1997 AA, L.C.",
-                "EntityType": "Foreign Limited Liability Company (LLC)",
-                "Status": "Inactive - Revoked (Revenue)",
-                "StateName": "TEXAS",
-                "RegistrationDate": "1997-04-30T12:14:00",
-                ...
-            }],
-            "Total": 1,
-            ...
-        }
-    """
+    """Client for Tennessee SOS Business Entity Search (control-number mode)."""
 
     def __init__(self, cfg: TNSeedConfig):
         self.cfg = cfg
@@ -55,10 +38,7 @@ class TNSOSClient:
         self._context = None
         self._page: Optional[Page] = None
         self._form_loaded: bool = False
-
-    # ------------------------------------------------------------------
-    # Lifecycle
-    # ------------------------------------------------------------------
+        self._api_url_fragment: Optional[str] = None  # learned at runtime
 
     async def close(self) -> None:
         for attr in ("_page", "_context", "_browser", "_playwright"):
@@ -101,12 +81,7 @@ class TNSOSClient:
         log.info("Browser ready (stealth mode active).")
         return self._page
 
-    # ------------------------------------------------------------------
-    # Form helpers
-    # ------------------------------------------------------------------
-
     async def _load_search_form(self, page: Page) -> bool:
-        """Navigate to the search page once; re-navigate only if the form disappears."""
         if self._form_loaded:
             try:
                 await page.locator("input").nth(1).wait_for(state="visible", timeout=2_000)
@@ -133,8 +108,6 @@ class TNSOSClient:
             return False
 
     async def _fill_and_submit(self, page: Page, cn_str: str) -> None:
-        """Clear the form, fill the Control No. input (second input), and click Search."""
-        # Clear button
         try:
             clear = page.locator('button:has-text("Clear"), input[value="Clear"]').first
             if await clear.is_visible():
@@ -143,13 +116,11 @@ class TNSOSClient:
         except Exception:
             pass
 
-        # The page has two inputs: [0] Business Name, [1] Control No.
         cn_input = page.locator("input").nth(1)
         await cn_input.wait_for(state="visible", timeout=5_000)
         await cn_input.fill("")
         await cn_input.fill(cn_str)
 
-        # Verify the value stuck
         actual = await cn_input.input_value()
         if actual != cn_str:
             log.warning("fill() mismatch: expected %r got %r — retrying with type()", cn_str, actual)
@@ -158,14 +129,57 @@ class TNSOSClient:
 
         log.debug("CN input value confirmed: %r", await cn_input.input_value())
 
-        # Click Search button
         search_btn = page.locator('button:has-text("Search")').first
         await search_btn.wait_for(state="visible", timeout=5_000)
         await search_btn.click()
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
+    async def _capture_search_response(self, page: Page, cn_str: str) -> Optional[dict]:
+        """
+        Collect all XHR responses for XHR_CAPTURE_TIMEOUT ms after submit.
+        Log every URL so we can identify the real API endpoint.
+        Return the first payload that has a 'Data' or 'Total' key, or None.
+        """
+        captured: list[dict] = []
+        seen_urls: list[str] = []
+
+        async def on_response(response):
+            url = response.url
+            status = response.status
+            ct = response.headers.get("content-type", "")
+            # Log every non-asset response
+            if not any(ext in url for ext in (".js", ".css", ".png", ".ico", ".woff")):
+                log.warning("XHR: status=%s ct=%r url=%s", status, ct[:40], url)
+            if "json" not in ct:
+                return
+            try:
+                payload = await response.json()
+                seen_urls.append(url)
+                log.warning("JSON response from %s — keys: %s", url, list(payload.keys()) if isinstance(payload, dict) else type(payload))
+                if isinstance(payload, dict) and ("Data" in payload or "Total" in payload):
+                    captured.append(payload)
+                    # Learn the fragment for future calls
+                    if self._api_url_fragment is None:
+                        # Extract last path segment as the fragment
+                        fragment = url.rstrip("/").split("/")[-1].split("?")[0]
+                        if fragment:
+                            self._api_url_fragment = fragment
+                            log.info("Learned API URL fragment: %r", fragment)
+            except Exception as exc:
+                log.debug("Could not parse JSON from %s: %s", url, exc)
+
+        page.on("response", on_response)
+        try:
+            await self._fill_and_submit(page, cn_str)
+            # Wait for responses to arrive
+            await page.wait_for_timeout(XHR_CAPTURE_TIMEOUT)
+        finally:
+            page.remove_listener("response", on_response)
+
+        if not captured:
+            log.warning("CN %s: no JSON response with Data/Total keys captured. All JSON URLs: %s", cn_str, seen_urls)
+            return None
+
+        return captured[0]
 
     async def warmup(self) -> None:
         log.info("Starting warmup...")
@@ -191,30 +205,20 @@ class TNSOSClient:
                 log.warning("Cloudflare block detected for CN %s", cn_str)
                 return "blocked", None
 
-            # Arm the response interceptor BEFORE clicking Search so we
-            # don't miss a fast response.
-            async with page.expect_response(
-                lambda r: API_URL_FRAGMENT in r.url,
-                timeout=XHR_TIMEOUT,
-            ) as resp_info:
-                await self._fill_and_submit(page, cn_str)
+            payload = await self._capture_search_response(page, cn_str)
 
-            response = await resp_info.value
-            payload = await response.json()
-            log.debug("CN %s API payload: %s", cn_str, str(payload)[:300])
+            if payload is None:
+                return "error", None
+
+            log.debug("CN %s payload: %s", cn_str, str(payload)[:300])
 
             total = payload.get("Total", 0)
             if total == 0 or not payload.get("Data"):
                 log.debug("CN %s not found (Total=0)", cn_str)
                 return "not_found", None
 
-            if await page.locator("text=Cloudflare").first.is_visible():
-                log.warning("Cloudflare block after search for CN %s", cn_str)
-                return "blocked", None
-
             rec = payload["Data"][0]
 
-            # Normalise registration date to YYYY-MM-DD or None
             raw_date = rec.get("RegistrationDate") or ""
             reg_date = raw_date[:10] if raw_date else None
 
@@ -234,9 +238,6 @@ class TNSOSClient:
                 "raw_source_url": page.url,
             }
 
-        except asyncio.TimeoutError:
-            log.warning("CN %s: XHR response timed out after %dms", cn_str, XHR_TIMEOUT)
-            return "error", None
         except Exception as exc:
             log.error("CN %s error: %s", cn_str, exc, exc_info=True)
             return "error", None
