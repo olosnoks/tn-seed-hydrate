@@ -13,7 +13,7 @@ log = logging.getLogger(__name__)
 NAV_TIMEOUT = 45_000
 FORM_TIMEOUT = 30_000
 SPA_BOOTSTRAP_WAIT = 4_000
-XHR_WAIT_MS = 8_000   # ms to wait for JSON response after submit
+XHR_WAIT_MS = 8_000
 
 BSEARCH_URL = "https://tncab.tnsos.gov/portal/business-entity-search"
 
@@ -24,9 +24,10 @@ class TNSOSClient:
     """Client for Tennessee SOS Business Entity Search (control-number mode).
 
     Flow per CN:
-      1. Dismiss any open Kendo help/modal window
+      1. Dismiss any open Kendo help/modal window (force-close via JS if needed)
       2. Fill input[1] (Control No.) with the zero-padded CN
-      3. Click the real Search button  (id starts with 'Search_')
+      3. Invoke the Search button's onclick handler directly via JS
+         (button may be hidden under a modal overlay, so we skip visibility check)
       4. Collect the JSON XHR response via a page 'response' listener
       5. Parse Data[0] from the confirmed payload shape
     """
@@ -89,52 +90,59 @@ class TNSOSClient:
     # ------------------------------------------------------------------
 
     async def _dismiss_any_modal(self, page: Page) -> None:
-        """Close any open Kendo window (help popup, error dialog, etc.)."""
+        """Force-close any open Kendo window via JS, then fall back to UI clicks."""
+        try:
+            # Fast path: destroy all open Kendo windows via JS
+            closed = await page.evaluate("""
+                () => {
+                    let count = 0;
+                    const wins = document.querySelectorAll('.k-window');
+                    wins.forEach(w => {
+                        const widget = window.kendo && kendo.widgetInstance(w);
+                        if (widget && widget.close) { widget.close(); count++; }
+                        else { w.remove(); count++; }
+                    });
+                    const overlay = document.querySelector('.k-overlay');
+                    if (overlay) overlay.remove();
+                    return count;
+                }
+            """)
+            if closed:
+                log.info("Dismissed %d Kendo window(s) via JS", closed)
+                await page.wait_for_timeout(300)
+                return
+        except Exception as exc:
+            log.debug("JS modal dismiss failed: %s", exc)
+
+        # UI fallback
         try:
             window = page.locator(".k-window").first
             if not await window.is_visible():
                 return
-            log.info("Modal detected — dismissing before search")
-            # Try close button inside the window titlebar first
+            log.info("Modal still visible — trying UI dismiss")
             for sel in [
                 ".k-window .k-window-titlebar .k-button",
                 ".k-window .k-window-action",
-                ".k-window button:has-text('Close')",
-                ".k-window button:has-text('OK')",
             ]:
                 try:
                     btn = page.locator(sel).first
                     if await btn.is_visible():
-                        await btn.click(timeout=3_000)
-                        await page.wait_for_timeout(400)
+                        await btn.click(timeout=2_000)
+                        await page.wait_for_timeout(300)
                         if not await window.is_visible():
-                            log.info("Modal dismissed via %s", sel)
                             return
                 except Exception:
                     continue
-            # Fallback: Escape key
             await page.keyboard.press("Escape")
-            await page.wait_for_timeout(400)
-            if not await window.is_visible():
-                log.info("Modal dismissed via Escape")
-                return
-            # Last resort: force-click the overlay
-            try:
-                overlay = page.locator(".k-overlay").first
-                if await overlay.is_visible():
-                    await overlay.click(force=True, timeout=2_000)
-                    await page.wait_for_timeout(400)
-            except Exception:
-                pass
+            await page.wait_for_timeout(300)
         except Exception as exc:
-            log.debug("_dismiss_any_modal: %s", exc)
+            log.debug("UI modal dismiss failed: %s", exc)
 
     # ------------------------------------------------------------------
     # Form helpers
     # ------------------------------------------------------------------
 
     async def _load_search_form(self, page: Page) -> bool:
-        """Navigate to the search page once; re-navigate only if the form disappears."""
         if self._form_loaded:
             try:
                 await page.locator("input").nth(1).wait_for(state="visible", timeout=2_000)
@@ -150,8 +158,6 @@ class TNSOSClient:
             log.warning("goto raised %s — continuing", exc)
 
         await page.wait_for_timeout(SPA_BOOTSTRAP_WAIT)
-
-        # Dismiss any help modal that auto-opens on first visit
         await self._dismiss_any_modal(page)
 
         try:
@@ -164,19 +170,22 @@ class TNSOSClient:
             return False
 
     async def _fill_and_submit(self, page: Page, cn_str: str) -> None:
-        """Dismiss any modal, fill Control No. input, click the real Search button."""
+        """Fill Control No. input and trigger search via JS onclick (skips visibility)."""
         await self._dismiss_any_modal(page)
 
-        # Clear button (best-effort)
+        # Best-effort clear
         try:
-            clear = page.locator('[id^="Clear_"]').first
-            if await clear.is_visible():
-                await clear.click(timeout=3_000)
-                await page.wait_for_timeout(400)
+            await page.evaluate("""
+                () => {
+                    const btn = document.querySelector('[id^="Clear_"]');
+                    if (btn && btn.onclick) btn.onclick();
+                }
+            """)
+            await page.wait_for_timeout(300)
         except Exception:
             pass
 
-        # input[1] = Control No. field (input[0] = Business Name)
+        # Fill Control No. (second input on the page)
         cn_input = page.locator("input").nth(1)
         await cn_input.wait_for(state="visible", timeout=5_000)
         await cn_input.fill("")
@@ -190,18 +199,33 @@ class TNSOSClient:
 
         log.debug("CN input confirmed: %r", await cn_input.input_value())
 
-        # The real Search button has id starting with 'Search_'
-        search_btn = page.locator('[id^="Search_"]').first
-        await search_btn.wait_for(state="visible", timeout=5_000)
-        await search_btn.click()
-        log.debug("Search button clicked")
+        # Invoke the Search button's onclick directly — bypasses visibility/overlay
+        triggered = await page.evaluate("""
+            () => {
+                const btn = document.querySelector('[id^="Search_"]');
+                if (!btn) return 'no_button';
+                if (typeof btn.onclick === 'function') {
+                    btn.onclick();
+                    return 'onclick';
+                }
+                // Extract function name from onclick attribute and call via window[]
+                const attr = btn.getAttribute('onclick') || '';
+                const match = attr.match(/window\\["([^"]+)"\\]/);
+                if (match && typeof window[match[1]] === 'function') {
+                    window[match[1]]();
+                    return 'window_fn:' + match[1];
+                }
+                btn.click();
+                return 'click';
+            }
+        """)
+        log.debug("Search triggered via: %s", triggered)
 
     # ------------------------------------------------------------------
     # XHR capture
     # ------------------------------------------------------------------
 
     async def _capture_search_response(self, page: Page, cn_str: str) -> Optional[dict]:
-        """Attach response listener, submit, wait XHR_WAIT_MS, return first Data/Total payload."""
         captured: list[dict] = []
 
         async def on_response(response):
@@ -219,7 +243,6 @@ class TNSOSClient:
         page.on("response", on_response)
         try:
             await self._fill_and_submit(page, cn_str)
-            # Poll until we have a result or timeout
             deadline = asyncio.get_event_loop().time() + XHR_WAIT_MS / 1000
             while not captured and asyncio.get_event_loop().time() < deadline:
                 await page.wait_for_timeout(200)
@@ -227,7 +250,7 @@ class TNSOSClient:
             page.remove_listener("response", on_response)
 
         if not captured:
-            log.warning("CN %s: no Data/Total JSON response captured within %dms", cn_str, XHR_WAIT_MS)
+            log.warning("CN %s: no Data/Total JSON captured within %dms", cn_str, XHR_WAIT_MS)
             return None
 
         return captured[0]
